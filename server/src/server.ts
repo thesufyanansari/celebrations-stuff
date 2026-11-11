@@ -4,7 +4,7 @@ import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { asc, desc, eq } from "drizzle-orm";
 import { getDb, closeDb } from "./db.js";
 import { createApiRouter, ApiError } from "./routes.js";
@@ -154,7 +154,7 @@ function findClientDist(): string | null {
   return null;
 }
 
-async function main(): Promise<void> {
+export async function startServer(): Promise<void> {
   if (!process.env.SESSION_SECRET && process.env.NODE_ENV === "production") {
     throw new Error("SESSION_SECRET is required in production");
   }
@@ -162,7 +162,8 @@ async function main(): Promise<void> {
     log("warn", "SESSION_SECRET not set — using an ephemeral dev secret; sessions will not survive restarts");
     process.env.SESSION_SECRET = `dev-only-${Date.now()}`;
   }
-  const port = Number(process.env.PORT ?? 3000);
+  const parsedPort = Number(process.env.PORT);
+  const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
   const app = createApp();
   const server = app.listen(port, "0.0.0.0", () => {
     log("info", "celebrations-stuff listening", { port, env: process.env.NODE_ENV ?? "development" });
@@ -180,9 +181,19 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => void shutdown("SIGINT"));
 }
 
-// Only run when executed directly (not when imported by tests).
-if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch((e) => {
+function isDirectRun(metaUrl: string): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return metaUrl === pathToFileURL(fs.realpathSync(entry)).href;
+  } catch {
+    return metaUrl === pathToFileURL(path.resolve(entry)).href;
+  }
+}
+
+// Only run when executed directly (not when imported by tests or root server.js).
+if (isDirectRun(import.meta.url)) {
+  startServer().catch((e) => {
     log("error", "startup failed", { error: String(e) });
     process.exit(1);
   });

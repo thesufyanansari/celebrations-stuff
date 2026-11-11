@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "main": "server.js",
   "description": "Celebrations Stuff \u2014 Amazon affiliate blog. React 19 + Vite frontend, Node.js + Express + MySQL (Drizzle) backend. Ported from the Hatch/Bun/SQLite original for Hostinger Node.js hosting.",
   "engines": {
     "node": ">=20"
@@ -15,7 +16,7 @@
     "build": "npm run build:server && npm run build:client",
     "build:server": "tsc -p tsconfig.json",
     "build:client": "npm run build --workspace=client",
-    "start": "node dist/server/src/server.js",
+    "start": "node server.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck --workspace=client",
     "db:migrate": "node dist/scripts/db-migrate.js",
     "db:seed": "node dist/scripts/db-seed.js",
