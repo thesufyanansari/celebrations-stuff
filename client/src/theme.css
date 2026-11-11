@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,700;0,9..40,900;1,9..40,400&display=swap');
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
@@ -6,7 +5,7 @@
   --text-xs: 12px;
   --text-xs--line-height: 16px;
   --text-sm: 14px;
-  --text-sm--line-height: 20px;
+  --text-sm--line-height: 21px;
   --text-base: 16px;
   --text-base--line-height: 26px;
   --text-lg: 18px;
@@ -18,41 +17,47 @@
   --text-3xl: 30px;
   --text-3xl--line-height: 38px;
   --text-4xl: 36px;
-  --text-4xl--line-height: 42px;
+  --text-4xl--line-height: 44px;
   --text-5xl: 48px;
-  --text-5xl--line-height: 52px;
+  --text-5xl--line-height: 54px;
   --font-serif: "DM Serif Display", Georgia, "Times New Roman", serif;
-  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
-/* Celebrations Stuff brand theme — matched to the owner's reference design:
-   deep warm charcoal, cream serif headlines, warm taupe body text, red accent.
-   The reference design is dark in both screenshots, so this palette applies
-   regardless of the viewer's system light/dark setting. */
+/* Celebrations Stuff Light Editorial Magazine Design System */
 :root {
-  color-scheme: dark;
-  --bg: #16130f;
-  --surface: #211c15;
-  --surface-alt: #2a241a;
-  --text: #f4ecdc;
-  --dim: #b3a58c;
-  --border: #3d3527;
-  --accent: #d8402a;
-  --accent-dark: #b62f1e;
-  --accent-soft: #e0654a;
-  --gold: #c9a24b;
-  --radius: 14px;
-  --space-surface: var(--surface);
-  --space-surface-alt: var(--surface-alt);
-  --space-muted: var(--dim);
-  --space-border: var(--border);
-  --space-accent: var(--accent);
+  color-scheme: light;
+  --bg: #faf8f5;
+  --surface: #ffffff;
+  --surface-alt: #f3efe8;
+  --footer-bg: #f1ece2;
+  --text: #1c1917;
+  --text-muted: #57534e;
+  --dim: var(--text-muted);
+  --border: #e5dfd5;
+  --border-strong: #cfc6b8;
+  --accent: #b42c1c;
+  --accent-dark: #912114;
+  --accent-soft: #9e2416;
+  --accent-tint: #fdf2f0;
+  --gold-bg: #fef6e4;
+  --gold-text: #75500e;
+  --danger: #b91c1c;
+  --danger-bg: #fef2f2;
+  --radius: 12px;
+  --shadow-card: 0 1px 3px rgba(28, 25, 23, 0.05);
+  --shadow-elevated: 0 10px 30px rgba(28, 25, 23, 0.08);
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 body {
   font-family: var(--font-sans);
   background: var(--bg);
   color: var(--text);
+  -webkit-font-smoothing: antialiased;
 }
 
 .font-display {
@@ -65,34 +70,67 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  background: var(--accent-tint);
   color: var(--accent-soft);
   border-radius: 999px;
-  padding: 0.45rem 1rem;
+  padding: 0.4rem 0.95rem;
   font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.22em;
+  letter-spacing: 0.16em;
   text-transform: uppercase;
 }
 
 .article-body p {
-  margin-bottom: 1.1em;
-  line-height: 1.75;
+  margin-bottom: 1.15em;
+  line-height: 1.78;
+  color: var(--text);
 }
-.article-body h2, .article-body h3 {
+
+.article-body h2,
+.article-body h3 {
   font-family: var(--font-serif);
   font-weight: 400;
-  margin: 1.4em 0 0.5em;
-  line-height: 1.2;
+  color: var(--text);
+  margin: 1.55em 0 0.55em;
+  line-height: 1.25;
 }
-.article-body h2 { font-size: 1.65rem; }
-.article-body h3 { font-size: 1.3rem; }
-.article-body ul { list-style: disc; padding-left: 1.4em; margin-bottom: 1.1em; }
-.article-body li { margin-bottom: 0.35em; line-height: 1.65; }
+
+.article-body h2 {
+  font-size: 1.65rem;
+}
+
+.article-body h3 {
+  font-size: 1.3rem;
+}
+
+.article-body ul {
+  list-style: disc;
+  padding-left: 1.4em;
+  margin-bottom: 1.2em;
+}
+
+.article-body li {
+  margin-bottom: 0.45em;
+  line-height: 1.68;
+}
 
 @layer base {
-  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
-    min-height: 2.25rem;
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible,
+  [role="button"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  button,
+  [role="button"],
+  select,
+  summary,
+  input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.5rem;
   }
 }

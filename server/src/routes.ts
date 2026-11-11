@@ -145,6 +145,44 @@ export function createApiRouter(db: Db): Router {
     ok(res, { settings: toSettings(s) });
   });
 
+  // ---------- public: featured products (real DB picks for homepage) ----------
+  r.get("/featured-products", async (req, res) => {
+    const limit = Math.min(24, parseQueryLimit(req.query.limit, 8));
+    const tag = await getAmazonTag(db);
+    const pubArticles = await db
+      .select()
+      .from(articles)
+      .where(eq(articles.status, "published"))
+      .orderBy(desc(articles.featured), desc(articles.views), desc(articles.createdAt));
+    if (pubArticles.length === 0) {
+      ok(res, { products: [] });
+      return;
+    }
+    const articleMap = new Map(pubArticles.map((a) => [a.id, a]));
+    const allProds = await db.select().from(products).orderBy(asc(products.sortOrder), asc(products.id));
+    const ranked = allProds
+      .filter((p) => articleMap.has(p.articleId))
+      .sort((a, b) => {
+        const artA = articleMap.get(a.articleId)!;
+        const artB = articleMap.get(b.articleId)!;
+        if (artA.featured !== artB.featured) return artA.featured ? -1 : 1;
+        if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+        return artB.views - artA.views || a.id - b.id;
+      })
+      .slice(0, limit)
+      .map((p) => {
+        const art = articleMap.get(p.articleId)!;
+        return {
+          ...toProduct(p),
+          amazonUrl: withTag(p.amazonUrl, tag),
+          articleTitle: art.title,
+          articleSlug: art.slug,
+          articleCategory: art.category,
+        };
+      });
+    ok(res, { products: ranked });
+  });
+
   // ---------- public: articles ----------
   r.get("/articles", async (req, res) => {
     const limit = parseQueryLimit(req.query.limit);

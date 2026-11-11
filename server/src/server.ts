@@ -10,6 +10,14 @@ import { getDb, closeDb, verifyDbConnection } from "./db.js";
 import { createApiRouter, ApiError } from "./routes.js";
 import { articles } from "./schema.js";
 import { escapeHtml, formatErrorDetails, log } from "./lib.js";
+import { renderSsrPage } from "./ssr.js";
+import {
+  PRIMARY_TAXONOMY,
+  findCategoryBySlugOrName,
+  matchingCategoryNames,
+  resolveLegacyCategoryRedirect,
+  slugifyCategory,
+} from "./taxonomy.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -44,23 +52,56 @@ export function createApp(): Express {
   app.get("/sitemap.xml", async (_req, res) => {
     try {
       const siteUrl = (process.env.SITE_URL ?? "https://celebrationsstuff.com").replace(/\/$/, "");
-      const rows = await db.select().from(articles).where(eq(articles.status, "published")).orderBy(desc(articles.createdAt));
-      const cats = [...new Set(rows.map((a) => a.category).filter(Boolean))].sort();
-      const urls: { loc: string; lastmod?: string }[] = [
-        { loc: `${siteUrl}/` },
-        { loc: `${siteUrl}/about` },
-        { loc: `${siteUrl}/contact` },
-        { loc: `${siteUrl}/privacy` },
-        { loc: `${siteUrl}/terms` },
-        { loc: `${siteUrl}/disclosure` },
-        ...cats.map((c) => ({ loc: `${siteUrl}/category/${encodeURIComponent(c)}` })),
-        ...rows.map((a) => ({
-          loc: `${siteUrl}/article/${a.slug}`,
-          lastmod: new Date(a.updatedAt).toISOString().slice(0, 10),
-        })),
-      ];
-      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls
-        .map((u) => `  <url><loc>${escapeHtml(u.loc)}</loc>${u.lastmod ? `<lastmod>${u.lastmod}</lastmod>` : ""}</url>`)
+      const rows = await db.select().from(articles).where(eq(articles.status, "published")).orderBy(desc(articles.updatedAt));
+      const latestMod = rows[0] ? new Date(rows[0].updatedAt).toISOString().slice(0, 10) : undefined;
+
+      const urlMap = new Map<string, string | undefined>();
+      const addUrl = (pathSuffix: string, lastmod?: string) => {
+        const loc = `${siteUrl}${pathSuffix}`;
+        if (!urlMap.has(loc)) urlMap.set(loc, lastmod);
+      };
+
+      addUrl("/", latestMod);
+      addUrl("/blog/", latestMod);
+      addUrl("/about/");
+      addUrl("/contact/");
+      addUrl("/affiliate-disclosure/");
+      addUrl("/privacy-policy/");
+      addUrl("/terms-and-conditions/");
+      addUrl("/disclaimer/");
+
+      // Include only category archives that actually have published articles.
+      for (const group of PRIMARY_TAXONOMY) {
+        const groupMatch = matchingCategoryNames({ name: group.name, slug: group.slug, blurb: group.blurb });
+        const groupRows = rows.filter((a) => groupMatch.has(a.category.trim().toLowerCase()));
+        if (groupRows.length > 0) {
+          addUrl(`/category/${group.slug}/`, new Date(groupRows[0]!.updatedAt).toISOString().slice(0, 10));
+        }
+        for (const sub of group.subcategories) {
+          const subRows = rows.filter((a) => a.category.trim().toLowerCase() === sub.name.toLowerCase());
+          if (subRows.length > 0) {
+            addUrl(`/category/${sub.slug}/`, new Date(subRows[0]!.updatedAt).toISOString().slice(0, 10));
+          }
+        }
+      }
+      // Also include any custom DB article categories not listed in PRIMARY_TAXONOMY.
+      for (const row of rows) {
+        const cat = row.category.trim();
+        if (!cat) continue;
+        const found = findCategoryBySlugOrName(cat);
+        const slug = found?.slug ?? slugifyCategory(cat);
+        if (slug) {
+          addUrl(`/category/${slug}/`, new Date(row.updatedAt).toISOString().slice(0, 10));
+        }
+      }
+
+      for (const a of rows) {
+        addUrl(`/blog/${encodeURIComponent(a.slug)}/`, new Date(a.updatedAt).toISOString().slice(0, 10));
+      }
+
+      const entries = [...urlMap.entries()].slice(0, 50_000);
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries
+        .map(([loc, lastmod]) => `  <url><loc>${escapeHtml(loc)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`)
         .join("\n")}\n</urlset>\n`;
       res.type("application/xml").send(xml);
     } catch (e) {
@@ -72,47 +113,115 @@ export function createApp(): Express {
   app.get("/robots.txt", (_req, res) => {
     const siteUrl = (process.env.SITE_URL ?? "https://celebrationsstuff.com").replace(/\/$/, "");
     res.type("text/plain").send(
-      `User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/admin\nDisallow: /api/auth\n\nSitemap: ${siteUrl}/sitemap.xml\n`,
+      [
+        "User-agent: *",
+        "Allow: /",
+        "Disallow: /admin",
+        "Disallow: /admin/",
+        "Disallow: /api/admin/",
+        "Disallow: /api/auth/",
+        "Disallow: /search/",
+        "",
+        `Sitemap: ${siteUrl}/sitemap.xml`,
+        "",
+      ].join("\n"),
     );
   });
 
-  // ---------- static frontend + prerender + SPA fallback ----------
+  // ---------- static frontend + single-hop 301 redirects + SSR + 404 ----------
   const clientDist = findClientDist();
-  // Prerender snapshots live in app-root/prerender/ (shipped in the ZIP and
-  // never wiped by `vite build`); client/dist/prerender is a fallback copy.
-  const appRoot = path.resolve(__dirname, "../../..");
-  const prerenderCandidates = [
-    process.env.PRERENDER_DIR,
-    path.join(appRoot, "prerender"),
-    clientDist ? path.join(clientDist, "prerender") : null,
-  ].filter(Boolean) as string[];
-  const prerenderDir = prerenderCandidates.find((d) => fs.existsSync(path.join(d, "..")) && fs.existsSync(d)) ?? prerenderCandidates[1] ?? null;
-
-  const BOT_RE = /bot|crawler|spider|facebookexternalhit|twitterbot|linkedinbot|slackbot|telegrambot|googlebot|bingbot|duckduckbot|yandexbot|baiduspider|applebot/i;
 
   if (clientDist) {
-    // Prerendered article HTML to bots only (see server/src/prerender.ts).
-    // Human visitors always get the SPA shell, which hydrates normally.
-    app.get("/article/:slug", (req, res, next) => {
-      const ua = req.get("user-agent") ?? "";
-      if (!BOT_RE.test(ua) || !prerenderDir) return next();
-      const file = path.join(prerenderDir, req.params.slug, "index.html");
-      if (fs.existsSync(file)) return res.sendFile(file);
+    const assetsDir = path.join(clientDist, "assets");
+    if (fs.existsSync(assetsDir)) {
+      app.use("/assets", express.static(assetsDir, { maxAge: "1y", immutable: true }));
+    }
+    app.use(express.static(clientDist, { index: false, maxAge: "1d" }));
+
+    const STATIC_REDIRECTS: Record<string, string> = {
+      "/blog": "/blog/",
+      "/search": "/search/",
+      "/about": "/about/",
+      "/contact": "/contact/",
+      "/disclosure": "/affiliate-disclosure/",
+      "/disclosure/": "/affiliate-disclosure/",
+      "/affiliate-disclosure": "/affiliate-disclosure/",
+      "/privacy": "/privacy-policy/",
+      "/privacy/": "/privacy-policy/",
+      "/privacy-policy": "/privacy-policy/",
+      "/terms": "/terms-and-conditions/",
+      "/terms/": "/terms-and-conditions/",
+      "/terms-and-conditions": "/terms-and-conditions/",
+      "/disclaimer": "/disclaimer/",
+      "/admin": "/admin/login",
+      "/admin/": "/admin/login",
+      "/admin/login/": "/admin/login",
+      "/admin/dashboard/": "/admin/dashboard",
+    };
+
+    app.use(async (req, res, next) => {
+      if (req.method !== "GET" && req.method !== "HEAD") return next();
+      if (req.path.startsWith("/api")) return next();
+      const qs = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+
+      const staticTarget = STATIC_REDIRECTS[req.path];
+      if (staticTarget && staticTarget !== req.path) {
+        res.redirect(301, `${staticTarget}${qs}`);
+        return;
+      }
+
+      // Legacy /article/<slug> -> 301 /blog/<slug>/
+      const legacyArticle = req.path.match(/^\/article\/([^/]+)\/?$/);
+      if (legacyArticle) {
+        const encodedSlug = encodeURIComponent(decodeURIComponent(legacyArticle[1]!));
+        res.redirect(301, `/blog/${encodedSlug}/${qs}`);
+        return;
+      }
+
+      // Missing trailing slash on /blog/<slug> -> 301 /blog/<slug>/
+      const noSlashBlog = req.path.match(/^\/blog\/([^/]+)$/);
+      if (noSlashBlog) {
+        const encodedSlug = encodeURIComponent(decodeURIComponent(noSlashBlog[1]!));
+        res.redirect(301, `/blog/${encodedSlug}/${qs}`);
+        return;
+      }
+
+      // Category normalization / legacy category redirects -> 301 /category/<slug>/
+      const catPath = req.path.match(/^\/category\/([^/]+)(\/?)$/);
+      if (catPath) {
+        let rawParam = catPath[1]!;
+        try {
+          rawParam = decodeURIComponent(rawParam);
+        } catch {
+          // keep raw param if malformed percent-encoding
+        }
+        let targetPath = resolveLegacyCategoryRedirect(rawParam);
+        if (!targetPath) {
+          // Check if a published DB article uses this category name/slug.
+          try {
+            const slugCandidate = slugifyCategory(rawParam);
+            const pubRows = await db.select({ category: articles.category }).from(articles).where(eq(articles.status, "published"));
+            const matched = pubRows.find((r) => slugifyCategory(r.category) === slugCandidate);
+            if (matched) targetPath = `/category/${slugCandidate}/`;
+          } catch {
+            // Defer DB failures to SSR/error handling.
+          }
+        }
+        if (targetPath && targetPath !== req.path) {
+          res.redirect(301, `${targetPath}${qs}`);
+          return;
+        }
+      }
+
       return next();
     });
-    app.use(express.static(clientDist, { index: false, maxAge: "1h" }));
-    // Express 5's /*splat does not match the bare "/" path, so serve the
-    // homepage explicitly — without this the site root 404s as JSON.
-    app.get("/", (_req, res, next) => {
-      const index = path.join(clientDist, "index.html");
-      if (fs.existsSync(index)) return res.sendFile(index);
-      return next();
+
+    app.get("/", (req, res, next) => {
+      void renderSsrPage(req, res, db, clientDist).catch(next);
     });
     app.get("/*splat", (req, res, next) => {
       if (req.path.startsWith("/api")) return next();
-      const index = path.join(clientDist, "index.html");
-      if (fs.existsSync(index)) return res.sendFile(index);
-      return next();
+      void renderSsrPage(req, res, db, clientDist).catch(next);
     });
   } else {
     log("warn", "client/dist not found — serving API only", { checked: CLIENT_DIST_CANDIDATES });

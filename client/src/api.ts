@@ -57,6 +57,16 @@ export interface Product {
   sortOrder: number;
 }
 
+export interface FeaturedProduct extends Product {
+  articleTitle: string;
+  articleSlug: string;
+  articleCategory: string;
+}
+
+export interface FeaturedProductsResponse {
+  products: FeaturedProduct[];
+}
+
 export interface ContactMessage {
   id: number;
   name: string;
@@ -209,6 +219,10 @@ export const api = {
   // -- public --
   getSettings(_args: Record<string, never> = {}): Promise<SettingsResponse> {
     return request<SettingsResponse>("/api/settings");
+  },
+
+  getFeaturedProducts(args: { limit?: number } = {}): Promise<FeaturedProductsResponse> {
+    return request<FeaturedProductsResponse>(`/api/featured-products${queryString({ limit: args.limit })}`);
   },
 
   listPublicArticles(args: { category?: string; search?: string; limit?: number }): Promise<ListPublicArticlesResponse> {
