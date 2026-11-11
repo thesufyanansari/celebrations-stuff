@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "main": "server.js",
-  "description": "Celebrations Stuff \u2014 Amazon affiliate blog. React 19 + Vite frontend, Node.js + Express + MySQL (Drizzle) backend. Ported from the Hatch/Bun/SQLite original for Hostinger Node.js hosting.",
+  "description": "Celebrations Stuff — Amazon affiliate blog. React 19 + Vite frontend, Node.js + Express + MySQL (Drizzle) backend. Ported from the Hatch/Bun/SQLite original for Hostinger Node.js hosting.",
   "engines": {
     "node": ">=20"
   },
