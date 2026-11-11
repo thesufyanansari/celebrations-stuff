@@ -1,0 +1,44 @@
+{
+  "name": "celebrations-stuff",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Celebrations Stuff \u2014 Amazon affiliate blog. React 19 + Vite frontend, Node.js + Express + MySQL (Drizzle) backend. Ported from the Hatch/Bun/SQLite original for Hostinger Node.js hosting.",
+  "engines": {
+    "node": ">=20"
+  },
+  "workspaces": [
+    "client"
+  ],
+  "scripts": {
+    "dev": "npm run build:server && node --watch dist/server/src/server.js",
+    "build": "npm run build:server && npm run build:client",
+    "build:server": "tsc -p tsconfig.json",
+    "build:client": "npm run build --workspace=client",
+    "start": "node dist/server/src/server.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck --workspace=client",
+    "db:migrate": "node dist/scripts/db-migrate.js",
+    "db:seed": "node dist/scripts/db-seed.js",
+    "db:verify": "node dist/scripts/db-verify.js",
+    "admin:create": "node dist/scripts/admin-create.js",
+    "prerender": "node dist/server/src/prerender.js"
+  },
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "cookie-parser": "^1.4.7",
+    "drizzle-orm": "^0.44.7",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.1.0",
+    "helmet": "^8.1.0",
+    "mysql2": "^3.14.4",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/bcrypt": "^6.0.0",
+    "@types/cookie-parser": "^1.4.9",
+    "@types/express": "^5.0.3",
+    "@types/node": "^24.3.0",
+    "drizzle-kit": "^0.31.7",
+    "typescript": "^5.9.3"
+  }
+}

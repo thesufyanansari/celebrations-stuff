@@ -1,0 +1,10 @@
+node_modules/
+client/node_modules/
+dist/
+client/dist/
+.env
+*.log
+.DS_Store
+app.db
+app.db-wal
+app.db-shm
