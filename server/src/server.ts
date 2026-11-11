@@ -6,10 +6,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { asc, desc, eq } from "drizzle-orm";
-import { getDb, closeDb } from "./db.js";
+import { getDb, closeDb, verifyDbConnection } from "./db.js";
 import { createApiRouter, ApiError } from "./routes.js";
 import { articles } from "./schema.js";
-import { escapeHtml, log } from "./lib.js";
+import { escapeHtml, formatErrorDetails, log } from "./lib.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -64,7 +64,7 @@ export function createApp(): Express {
         .join("\n")}\n</urlset>\n`;
       res.type("application/xml").send(xml);
     } catch (e) {
-      log("error", "sitemap failed", { error: String(e) });
+      log("error", "sitemap failed", formatErrorDetails(e));
       res.status(500).type("application/xml").send(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>`);
     }
   });
@@ -123,7 +123,7 @@ export function createApp(): Express {
     res.status(404).json({ error: { code: "not_found", message: "Not found" } });
   });
 
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ApiError) {
       res.status(err.status).json({ error: { code: err.code, message: err.message } });
       return;
@@ -132,7 +132,11 @@ export function createApp(): Express {
       res.status(400).json({ error: { code: "validation", message: "Invalid JSON body" } });
       return;
     }
-    log("error", "unhandled error", { error: String(err) });
+    log("error", "unhandled error", {
+      method: req.method,
+      path: req.originalUrl.split("?")[0],
+      ...formatErrorDetails(err),
+    });
     res.status(500).json({ error: { code: "internal", message: "Internal server error" } });
   });
 
@@ -154,6 +158,19 @@ function findClientDist(): string | null {
   return null;
 }
 
+// Temporary startup DB connectivity check (non-public; logs SELECT 1 result only).
+async function runStartupDbCheck(): Promise<void> {
+  const result = await verifyDbConnection();
+  if (result.ok) {
+    log("info", "startup database check succeeded", { db: result.summary });
+  } else {
+    log("error", "startup database check failed", {
+      db: result.summary,
+      ...formatErrorDetails(result.error),
+    });
+  }
+}
+
 export async function startServer(): Promise<void> {
   if (!process.env.SESSION_SECRET && process.env.NODE_ENV === "production") {
     throw new Error("SESSION_SECRET is required in production");
@@ -167,6 +184,7 @@ export async function startServer(): Promise<void> {
   const app = createApp();
   const server = app.listen(port, "0.0.0.0", () => {
     log("info", "celebrations-stuff listening", { port, env: process.env.NODE_ENV ?? "development" });
+    void runStartupDbCheck();
   });
 
   const shutdown = async (signal: string) => {
@@ -194,7 +212,7 @@ function isDirectRun(metaUrl: string): boolean {
 // Only run when executed directly (not when imported by tests or root server.js).
 if (isDirectRun(import.meta.url)) {
   startServer().catch((e) => {
-    log("error", "startup failed", { error: String(e) });
+    log("error", "startup failed", formatErrorDetails(e));
     process.exit(1);
   });
 }

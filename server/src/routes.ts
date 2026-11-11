@@ -4,7 +4,7 @@ import rateLimit from "express-rate-limit";
 import bcrypt from "bcrypt";
 import { adminUsers, articles, contactMessages, products, sessions, siteSettings } from "./schema.js";
 import type { Db } from "./db.js";
-import { isValidAmazonUrl, log, slugify, withTag } from "./lib.js";
+import { formatErrorDetails, isValidAmazonUrl, log, slugify, withTag } from "./lib.js";
 import { productCounts, toArticle, toMessage, toProduct, toSettings } from "./serializers.js";
 import {
   articleInputSchema,
@@ -68,7 +68,7 @@ export function createApiRouter(db: Db): Router {
     try {
       await loadSession(req as AuthedRequest, db);
     } catch (e) {
-      log("warn", "session load failed", { error: String(e) });
+      log("warn", "session load failed", formatErrorDetails(e));
     }
     next();
   });
