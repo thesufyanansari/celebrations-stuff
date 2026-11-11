@@ -25,6 +25,10 @@
     "prerender": "node dist/server/src/prerender.js"
   },
   "dependencies": {
+    "@types/bcrypt": "^6.0.0",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.6",
     "bcrypt": "^6.0.0",
     "cookie-parser": "^1.4.7",
     "drizzle-orm": "^0.44.7",
@@ -32,14 +36,10 @@
     "express-rate-limit": "^8.1.0",
     "helmet": "^8.1.0",
     "mysql2": "^3.14.4",
+    "typescript": "^5.9.3",
     "zod": "^4.1.12"
   },
   "devDependencies": {
-    "@types/bcrypt": "^6.0.0",
-    "@types/cookie-parser": "^1.4.9",
-    "@types/express": "^5.0.3",
-    "@types/node": "^24.3.0",
-    "drizzle-kit": "^0.31.7",
-    "typescript": "^5.9.3"
+    "drizzle-kit": "^0.31.7"
   }
 }
