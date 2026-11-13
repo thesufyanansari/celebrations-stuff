@@ -4,8 +4,8 @@ import { asc, desc, eq } from "drizzle-orm";
 import type { Request, Response } from "express";
 import type { Db } from "./db.js";
 import { articles, products, siteSettings } from "./schema.js";
-import { escapeHtml, log, plainText, withTag } from "./lib.js";
-import { productCounts, toArticle, toProduct, toSettings } from "./serializers.js";
+import { escapeHtml, log, parseArticleSections, plainText, slugToTitleFallback, withTag } from "./lib.js";
+import { getTrendingProducts, productCounts, toArticle, toProduct, toSettings } from "./serializers.js";
 import {
   PRIMARY_TAXONOMY,
   findCategoryBySlugOrName,
@@ -64,7 +64,7 @@ const STATIC_PAGE_DATA: Record<
         heading: "Amazon Associates Program Participation",
         paragraphs: [
           "Celebrations Stuff is a participant in the Amazon Services LLC Associates Program, an affiliate advertising program designed to provide a means for sites to earn advertising fees by advertising and linking to Amazon.com.",
-          "As an Amazon Associate, Celebrations Stuff earns from qualifying purchases. Product buttons labeled Check on Amazon include our affiliate tracking tag and take you to Amazon at the exact same price you would pay directly.",
+          "As an Amazon Associate, Celebrations Stuff earns from qualifying purchases. Product buttons labeled Buy Now include our affiliate tracking tag and take you to Amazon at the exact same price you would pay directly.",
         ],
       },
       {
@@ -175,38 +175,246 @@ function safeJsonLd(data: unknown): string {
   return JSON.stringify(data).replace(/</g, "\\u003c");
 }
 
-function renderMarkdownHtml(markdown: string, articleTitle: string): string {
-  const blocks = markdown
-    .split(/\n\s*\n/)
-    .map((b) => b.trim())
-    .filter(Boolean);
+type ProductRow = typeof products.$inferSelect;
 
-  // Skip leading duplicate `## <Article Title>` since H1 already displays the title.
-  if (blocks.length > 0 && blocks[0]!.startsWith("## ")) {
-    const headingText = blocks[0]!.slice(3).trim().toLowerCase();
-    if (headingText === articleTitle.trim().toLowerCase()) {
-      blocks.shift();
-    }
-  }
+function renderInlineProductHtml(
+  prod: {
+    id: number;
+    title: string;
+    imageUrl?: string;
+    price?: string;
+    shortNote?: string;
+    amazonUrl?: string;
+    badge?: string;
+  },
+  amazonTag: string,
+  rank?: number,
+): string {
+  const taggedUrl = withTag(prod.amazonUrl || "", amazonTag);
+  const eager = typeof rank === "number" && rank <= 2;
+  const rankHtml = typeof rank === "number"
+    ? `<span class="rounded-full bg-[var(--surface)]/95 px-2.5 py-1 text-[11px] font-bold text-[var(--text)] shadow-sm ring-1 ring-[var(--border)]">#${rank}</span>`
+    : "";
+  const badgeHtml = prod.badge
+    ? `<span class="rounded-full bg-[var(--gold-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold-text)] shadow-sm ring-1 ring-amber-200">${escapeHtml(prod.badge)}</span>`
+    : "";
+  const badgesContainer =
+    rankHtml || badgeHtml
+      ? `<div class="pointer-events-none absolute left-3 top-3 flex flex-wrap gap-1.5">${rankHtml}${badgeHtml}</div>`
+      : "";
 
-  return blocks
-    .map((block) => {
-      if (block.startsWith("### ")) {
-        return `<h3>${escapeHtml(block.slice(4))}</h3>`;
+  const imageHtml = prod.imageUrl
+    ? `<img src="${escapeHtml(prod.imageUrl)}" alt="${escapeHtml(prod.title)}" width="400" height="300" loading="${eager ? "eager" : "lazy"}" decoding="async" class="h-full w-full object-contain" />`
+    : `<div class="flex aspect-[4/3] w-full items-center justify-center bg-[var(--surface-alt)] text-sm font-medium text-[var(--text-muted)]">Product Photo</div>`;
+
+  const priceHtml = prod.price
+    ? `<p class="text-xs text-[var(--text-muted)]">Listed price: <strong class="text-base font-bold text-[var(--text)]">${escapeHtml(prod.price)}</strong> <span class="text-[11px]">(subject to change)</span></p>`
+    : `<p class="text-xs font-medium text-[var(--text-muted)]">Check live price on Amazon</p>`;
+
+  const ctaHtml = taggedUrl
+    ? `<a href="${escapeHtml(taggedUrl)}" target="_blank" rel="sponsored noopener noreferrer" class="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-[var(--accent-dark)] w-full sm:w-auto">Buy Now <span aria-hidden="true">&rarr;</span></a>`
+    : "";
+
+  return `
+    <aside aria-label="Product details: ${escapeHtml(prod.title)}" class="not-prose my-7 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]">
+      <div class="flex flex-col sm:flex-row">
+        <div class="relative flex aspect-[4/3] w-full items-center justify-center bg-white p-3 sm:w-2/5 sm:shrink-0 sm:border-r sm:border-[var(--border)]">
+          ${imageHtml}
+          ${badgesContainer}
+        </div>
+        <div class="flex flex-1 flex-col justify-between p-5 sm:p-6">
+          <div>
+            <h3 class="font-display text-lg font-bold leading-snug text-[var(--text)] sm:text-xl">${escapeHtml(prod.title)}</h3>
+            ${prod.shortNote ? `<p class="mt-2 text-sm leading-relaxed text-[var(--text-muted)]">${escapeHtml(prod.shortNote)}</p>` : ""}
+          </div>
+          <div class="mt-5 border-t border-[var(--border)] pt-4">
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>${priceHtml}</div>
+              <div>${ctaHtml}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  `;
+}
+
+function replaceInternalUrlsInText(
+  text: string,
+  articleMapBySlug?: Map<string, typeof articles.$inferSelect>,
+): string {
+  return text.replace(/https?:\/\/(?:www\.)?celebrationsstuff\.com\/blog\/([a-z0-9-]+)\/?/gi, (_, slug) => {
+    const cleanSlug = String(slug).toLowerCase();
+    const target = articleMapBySlug?.get(cleanSlug);
+    const title = target ? target.title : slugToTitleFallback(cleanSlug);
+    return `<a href="/blog/${encodeURIComponent(cleanSlug)}/" class="font-bold text-[var(--accent)] hover:underline">${escapeHtml(title)}</a>`;
+  });
+}
+
+function renderTrendingProductCardHtml(
+  p: {
+    id: number;
+    title: string;
+    imageUrl?: string;
+    price?: string;
+    shortNote?: string;
+    amazonUrl?: string;
+    badge?: string;
+    articleTitle: string;
+    articleSlug: string;
+  },
+  amazonTag: string,
+  visibilityClass = "flex",
+): string {
+  const taggedUrl = withTag(p.amazonUrl ?? "", amazonTag);
+  const imageHtml = p.imageUrl
+    ? `<img src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(p.title)}" width="400" height="300" loading="lazy" decoding="async" class="h-full w-full object-contain object-center" />`
+    : `<div class="flex h-full w-full items-center justify-center bg-[var(--surface-alt)] text-sm font-medium text-[var(--text-muted)]">Product Photo</div>`;
+
+  const badgeHtml = p.badge
+    ? `<span class="absolute left-3 top-3 rounded-full bg-[var(--gold-bg)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--gold-text)] ring-1 ring-amber-200 shadow-sm">${escapeHtml(p.badge)}</span>`
+    : "";
+
+  return `
+    <article class="${visibilityClass} h-full flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-elevated)]">
+      <div class="relative flex h-[220px] sm:h-[240px] lg:h-[280px] w-full shrink-0 items-center justify-center border-b border-[var(--border)] bg-white p-3.5 sm:p-4">
+        ${imageHtml}
+        ${badgeHtml}
+      </div>
+      <div class="flex flex-1 flex-col p-4 sm:p-5">
+        <a href="/blog/${encodeURIComponent(p.articleSlug)}/" class="text-xs font-bold uppercase tracking-[0.08em] text-[var(--accent-soft)] hover:underline line-clamp-1">
+          From: ${escapeHtml(p.articleTitle)}
+        </a>
+        <h3 class="mt-1.5 font-display text-base sm:text-lg font-bold leading-snug line-clamp-3 text-[var(--text)]">
+          ${escapeHtml(p.title)}
+        </h3>
+        ${
+          p.shortNote
+            ? `<p class="mt-1.5 line-clamp-2 text-sm leading-relaxed text-[var(--text-muted)]">${escapeHtml(p.shortNote)}</p>`
+            : ""
+        }
+        <div class="mt-auto pt-4">
+          ${
+            p.price
+              ? `<p class="mb-2 text-xs font-medium text-[var(--text-muted)]">Listed: <strong class="font-bold text-[var(--text)]">${escapeHtml(p.price)}</strong></p>`
+              : ""
+          }
+          <a href="${escapeHtml(taggedUrl)}" target="_blank" rel="sponsored noopener noreferrer" class="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:bg-[var(--accent-dark)]">
+            Buy Now <span aria-hidden="true">&rarr;</span>
+          </a>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderMarkdownHtml(
+  markdown: string,
+  articleTitle: string,
+  articleProducts: ProductRow[] = [],
+  amazonTag = "",
+  publishedArticlesMap?: Map<string, typeof articles.$inferSelect>,
+): string {
+  const { sections, unassigned } = parseArticleSections(markdown, articleTitle, articleProducts);
+
+  const sectionsHtml = sections
+    .map((sec) => {
+      const parts: string[] = [];
+      if (sec.heading) {
+        parts.push(`<h2>${escapeHtml(sec.heading.replace(/^##\s*/, ""))}</h2>`);
       }
-      if (block.startsWith("## ")) {
-        return `<h2>${escapeHtml(block.slice(3))}</h2>`;
+
+      if (sec.isFaq && sec.faqItems && sec.faqItems.length > 0) {
+        parts.push(
+          `<div class="faq-accordion-group not-prose my-6 space-y-3">${sec.faqItems
+            .map(
+              (item) => `
+            <details class="faq-item group overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] transition hover:border-[var(--border-strong)]">
+              <summary class="flex cursor-pointer list-none items-center justify-between gap-4 p-4 font-display text-lg font-bold text-[var(--text)] select-none sm:p-5 [&::-webkit-details-marker]:hidden">
+                <span class="leading-snug">${escapeHtml(item.question)}</span>
+                <span class="faq-icon flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--surface-alt)] text-base font-bold text-[var(--text-muted)] group-hover:text-[var(--accent)]" aria-hidden="true">+</span>
+              </summary>
+              <div class="border-t border-[var(--border)] px-4 py-4 text-base leading-relaxed text-[var(--text-muted)] sm:px-5">
+                ${item.answer
+                  .split(/\n\s*\n/)
+                  .map((p) => `<p class="mb-2 last:mb-0">${replaceInternalUrlsInText(escapeHtml(p.trim()), publishedArticlesMap)}</p>`)
+                  .join("")}
+              </div>
+            </details>`,
+            )
+            .join("")}</div>`,
+        );
+        return parts.join("\n");
       }
-      const lines = block
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
-      if (lines.length > 0 && lines.every((l) => l.startsWith("- "))) {
-        return `<ul>${lines.map((l) => `<li>${escapeHtml(l.slice(2))}</li>`).join("")}</ul>`;
+
+      if (sec.isRelated && sec.relatedSlugs && sec.relatedSlugs.length > 0) {
+        parts.push(
+          `<div class="not-prose my-6 grid gap-4 sm:grid-cols-2">${sec.relatedSlugs
+            .map((slug) => {
+              const target = publishedArticlesMap?.get(slug);
+              const title = target ? target.title : slugToTitleFallback(slug);
+              const category = target ? target.category : "Buying Guide";
+              return `
+              <a href="/blog/${encodeURIComponent(slug)}/" class="group flex items-center gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-sm transition hover:border-[var(--border-strong)] hover:shadow-md">
+                ${
+                  target?.coverImageUrl
+                    ? `<img src="${escapeHtml(target.coverImageUrl)}" alt="${escapeHtml(title)}" class="aspect-[16/10] w-24 shrink-0 rounded object-cover" loading="lazy" />`
+                    : ""
+                }
+                <div class="min-w-0">
+                  <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--accent-soft)]">${escapeHtml(category)}</span>
+                  <h4 class="font-display text-base font-bold text-[var(--text)] group-hover:text-[var(--accent)] line-clamp-2">${escapeHtml(title)}</h4>
+                </div>
+              </a>`;
+            })
+            .join("")}</div>`,
+        );
+        return parts.join("\n");
       }
-      return `<p>${escapeHtml(block.replace(/\n/g, " "))}</p>`;
+
+      for (const block of sec.blocks) {
+        if (block.startsWith("### ")) {
+          parts.push(`<h3>${escapeHtml(block.slice(4))}</h3>`);
+          continue;
+        }
+        const lines = block
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
+        if (lines.length > 0 && lines.every((l) => l.startsWith("- "))) {
+          parts.push(
+            `<ul>${lines
+              .map(
+                (l) =>
+                  `<li>${replaceInternalUrlsInText(escapeHtml(l.slice(2)), publishedArticlesMap)}</li>`,
+              )
+              .join("")}</ul>`,
+          );
+          continue;
+        }
+        if (/^Price:\s*/i.test(block)) {
+          parts.push(`<p class="text-sm font-medium text-[var(--text-muted)]">${escapeHtml(block)}</p>`);
+          continue;
+        }
+        parts.push(`<p>${replaceInternalUrlsInText(escapeHtml(block.replace(/\n/g, " ")), publishedArticlesMap)}</p>`);
+      }
+      if (sec.product) {
+        parts.push(renderInlineProductHtml(sec.product, amazonTag, sec.rank));
+      }
+      return parts.join("\n");
     })
     .join("\n");
+
+  const unassignedHtml = unassigned.length
+    ? `<section aria-labelledby="additional-picks-heading" class="not-prose mt-10">
+        <h2 id="additional-picks-heading" class="font-display border-b border-[var(--border-strong)] pb-3 text-2xl sm:text-3xl">More Recommended Picks (${unassigned.length})</h2>
+        <div class="mt-6 flex flex-col gap-6">
+          ${unassigned.map((p, i) => renderInlineProductHtml(p, amazonTag, articleProducts.length - unassigned.length + i + 1)).join("\n")}
+        </div>
+      </section>`
+    : "";
+
+  return `${sectionsHtml}\n${unassignedHtml}`;
 }
 
 function readShellHtml(clientDist: string): string | null {
@@ -422,28 +630,7 @@ export async function renderSsrPage(
     const canonical = `${siteUrl}/`;
     const featured = publishedArticles.filter((a) => a.featured).slice(0, 3);
     const latest = publishedArticles.slice(0, 9);
-    const allProds = await db.select().from(products).orderBy(asc(products.sortOrder), asc(products.id));
-    const articleMap = new Map(publishedArticles.map((a) => [a.id, a]));
-    const featuredProds = allProds
-      .filter((p) => articleMap.has(p.articleId))
-      .sort((a, b) => {
-        const artA = articleMap.get(a.articleId)!;
-        const artB = articleMap.get(b.articleId)!;
-        if (artA.featured !== artB.featured) return artA.featured ? -1 : 1;
-        if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-        return artB.views - artA.views || a.id - b.id;
-      })
-      .slice(0, 6)
-      .map((p) => {
-        const art = articleMap.get(p.articleId)!;
-        return {
-          ...toProduct(p),
-          amazonUrl: withTag(p.amazonUrl, amazonTag),
-          articleTitle: art.title,
-          articleSlug: art.slug,
-          articleCategory: art.category,
-        };
-      });
+    const trendingProducts = await getTrendingProducts(db, amazonTag, 48);
     const mainHtml = `
       <section>
         <h1 class="font-display text-4xl">Thoughtful Buying Guides &amp; Curated Amazon Finds</h1>
@@ -458,6 +645,27 @@ export async function renderSsrPage(
                   `<li><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a> — ${escapeHtml(a.excerpt)}</li>`,
               )
               .join("")}</ul></section>`
+          : ""
+      }
+      ${
+        trendingProducts.length > 0
+          ? `<section class="mt-14" aria-labelledby="finds-heading">
+              <div class="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--border)] pb-3">
+                <div class="flex flex-wrap items-baseline gap-3">
+                  <h2 id="finds-heading" class="font-display text-2xl sm:text-3xl">Trending Amazon Finds</h2>
+                  <a href="/affiliate-disclosure/" class="text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline">Affiliate disclosure</a>
+                </div>
+              </div>
+              <div class="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                ${trendingProducts
+                  .slice(0, 3)
+                  .map((p, i) => {
+                    const visibility = i === 0 ? "flex" : i === 1 ? "hidden sm:flex" : "hidden lg:flex";
+                    return renderTrendingProductCardHtml(p, amazonTag, visibility);
+                  })
+                  .join("\n")}
+              </div>
+            </section>`
           : ""
       }
       <section class="mt-10">
@@ -504,7 +712,7 @@ export async function renderSsrPage(
         },
       ],
       bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: { ...baseInitialData, featuredProducts: featuredProds },
+      initialData: { ...baseInitialData, featuredProducts: trendingProducts },
     });
     res.type("text/html").send(html);
     return;
@@ -587,7 +795,8 @@ export async function renderSsrPage(
     const publishedIso = new Date(article.createdAt).toISOString();
     const updatedIso = new Date(article.updatedAt).toISOString();
 
-    const bodyContent = renderMarkdownHtml(article.content, article.title);
+    const publishedArticlesMap = new Map(publishedArticles.map((a) => [a.slug, a]));
+    const bodyContent = renderMarkdownHtml(article.content, article.title, articleProducts, amazonTag, publishedArticlesMap);
     const relatedRows = publishedArticles
       .filter((a) => a.id !== article.id)
       .sort((a, b) => (b.category === article.category ? 1 : 0) - (a.category === article.category ? 1 : 0))
@@ -598,16 +807,6 @@ export async function renderSsrPage(
       products: articleProducts.map((p) => ({ ...toProduct(p), amazonUrl: withTag(p.amazonUrl, amazonTag) })),
       related: relatedRows.map((a) => toArticle(a, counts.get(a.id) ?? 0)),
     };
-    const productsHtml = articleProducts.length
-      ? `<section class="mt-8"><h2>Recommended Products</h2><ul>${articleProducts
-          .map(
-            (p) =>
-              `<li><h3>${escapeHtml(p.title)}</h3>${p.shortNote ? `<p>${escapeHtml(p.shortNote)}</p>` : ""}${
-                p.price ? `<p>Listed Price: ${escapeHtml(p.price)}</p>` : ""
-              }<a href="${escapeHtml(withTag(p.amazonUrl, amazonTag))}" target="_blank" rel="sponsored noopener noreferrer">Check on Amazon</a></li>`,
-          )
-          .join("")}</ul></section>`
-      : "";
 
     const mainHtml = `
       <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li><a href="/category/${catSlug}/">${escapeHtml(article.category)}</a></li><li>/</li><li>${escapeHtml(article.title)}</li></ol></nav>
@@ -619,7 +818,9 @@ export async function renderSsrPage(
         ${article.excerpt ? `<p class="mt-3 text-lg">${escapeHtml(article.excerpt)}</p>` : ""}
         <p class="mt-4 text-xs text-[var(--text-muted)]">${escapeHtml(disclosure)}</p>
         <div class="article-body mt-6">${bodyContent}</div>
-        ${productsHtml}
+        <p class="mt-8 text-xs leading-relaxed text-[var(--text-muted)]">
+          ${escapeHtml(disclosure)} <a href="/disclaimer/" class="underline underline-offset-2">Pricing &amp; product disclaimer</a>
+        </p>
       </article>`;
 
     const html = injectHeadAndBody(shell, {

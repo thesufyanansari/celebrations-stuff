@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type AnchorHTMLAttributes, type ReactNode } from "react";
+import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type AnchorHTMLAttributes } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, ApiError, type ApiResponse, type FeaturedProduct } from "./api";
 import {
@@ -22,7 +22,7 @@ import {
   slugifyCategory,
   type CategoryDef,
 } from "./taxonomy";
-import { formatDate, readTime, responsiveImageProps, withTag } from "./utils";
+import { formatDate, parseArticleSections, readTime, responsiveImageProps, slugToTitleFallback, withTag, type FaqItem } from "./utils";
 import logoUrl from "./assets/logo.png";
 
 const AdminPanel = lazy(() => import("./AdminPanel"));
@@ -98,7 +98,7 @@ const STATIC_PAGES: Record<
         heading: "Amazon Associates Program Participation",
         body: [
           "Celebrations Stuff is a participant in the Amazon Services LLC Associates Program, an affiliate advertising program designed to provide a means for sites to earn advertising fees by advertising and linking to Amazon.com.",
-          "As an Amazon Associate, Celebrations Stuff earns from qualifying purchases. Product buttons labeled Check on Amazon include our affiliate tracking tag and take you to Amazon at the exact same price you would pay directly.",
+          "As an Amazon Associate, Celebrations Stuff earns from qualifying purchases. Product buttons labeled Buy Now include our affiliate tracking tag and take you to Amazon at the exact same price you would pay directly.",
         ],
       },
       {
@@ -268,38 +268,263 @@ function pageNumbers(current: number, total: number): (number | "ellipsis")[] {
   return out;
 }
 
-function renderContent(content: string, articleTitle: string): ReactNode[] {
-  const blocks = content
-    .split(/\n\s*\n/)
-    .map((b) => b.trim())
-    .filter(Boolean);
+function TextWithInternalLinks({
+  text,
+  articlesMap,
+  onNavigate,
+}: {
+  text: string;
+  articlesMap: Map<string, Article>;
+  onNavigate: (href: string) => void;
+}) {
+  const regex = /https?:\/\/(?:www\.)?celebrationsstuff\.com\/blog\/([a-z0-9-]+)\/?/gi;
+  if (!regex.test(text)) {
+    return <>{text}</>;
+  }
+  regex.lastIndex = 0;
 
-  // Avoid repeating H1 as the first H2 immediately below the hero image.
-  if (blocks.length > 0 && blocks[0]!.startsWith("## ")) {
-    const firstHeading = blocks[0]!.slice(3).trim().toLowerCase();
-    if (firstHeading === articleTitle.trim().toLowerCase()) {
-      blocks.shift();
+  const parts: (string | { slug: string; target?: Article })[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
     }
+    const slug = match[1]!.toLowerCase();
+    parts.push({ slug, target: articlesMap.get(slug) });
+    lastIndex = regex.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
   }
 
-  return blocks.map((block, i) => {
-    if (block.startsWith("### ")) return <h3 key={i}>{block.slice(4)}</h3>;
-    if (block.startsWith("## ")) return <h2 key={i}>{block.slice(3)}</h2>;
-    const lines = block
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length > 0 && lines.every((l) => l.startsWith("- "))) {
-      return (
-        <ul key={i}>
-          {lines.map((l, j) => (
-            <li key={j}>{l.slice(2)}</li>
-          ))}
-        </ul>
-      );
-    }
-    return <p key={i}>{block}</p>;
-  });
+  return (
+    <>
+      {parts.map((p, idx) => {
+        if (typeof p === "string") return <Fragment key={idx}>{p}</Fragment>;
+        const title = p.target ? p.target.title : slugToTitleFallback(p.slug);
+        return (
+          <AppLink
+            key={idx}
+            href={`/blog/${encodeURIComponent(p.slug)}/`}
+            onNavigate={onNavigate}
+            className="font-bold text-[var(--accent)] hover:underline"
+          >
+            {title}
+          </AppLink>
+        );
+      })}
+    </>
+  );
+}
+
+function FaqAccordionItem({ item }: { item: FaqItem }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      open={open}
+      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
+      className="faq-item group overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] transition hover:border-[var(--border-strong)]"
+    >
+      <summary
+        aria-expanded={open}
+        className="flex cursor-pointer list-none items-center justify-between gap-4 p-4 font-display text-lg font-bold text-[var(--text)] select-none transition hover:text-[var(--accent)] sm:p-5"
+      >
+        <span className="leading-snug">{item.question}</span>
+        <span
+          className={`faq-icon flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-base font-bold transition-all ${
+            open
+              ? "bg-[var(--accent-tint)] text-[var(--accent)]"
+              : "bg-[var(--surface-alt)] text-[var(--text-muted)] group-hover:text-[var(--accent)]"
+          }`}
+          aria-hidden="true"
+        >
+          {open ? "−" : "+"}
+        </span>
+      </summary>
+      <div className="border-t border-[var(--border)] px-4 py-4 text-base leading-relaxed text-[var(--text-muted)] sm:px-5">
+        {item.answer.split(/\n\s*\n/).map((para, i) => (
+          <p key={i} className="mb-2 last:mb-0">
+            {para.trim()}
+          </p>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function FaqAccordion({ items }: { items: FaqItem[] }) {
+  if (!items || items.length === 0) return null;
+  return (
+    <div className="faq-accordion-group not-prose my-6 space-y-3">
+      {items.map((item, idx) => (
+        <FaqAccordionItem key={idx} item={item} />
+      ))}
+    </div>
+  );
+}
+
+function RelatedGuidesGrid({
+  slugs,
+  articlesMap,
+  onNavigate,
+}: {
+  slugs: string[];
+  articlesMap: Map<string, Article>;
+  onNavigate: (href: string) => void;
+}) {
+  if (!slugs || slugs.length === 0) return null;
+  return (
+    <div className="not-prose my-6 grid gap-4 sm:grid-cols-2">
+      {slugs.map((slug) => {
+        const target = articlesMap.get(slug);
+        const title = target ? target.title : slugToTitleFallback(slug);
+        const category = target ? target.category : "Buying Guide";
+        const href = articleHref(slug);
+        return (
+          <AppLink
+            key={slug}
+            href={href}
+            onNavigate={onNavigate}
+            className="group flex items-center gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-sm transition hover:border-[var(--border-strong)] hover:shadow-md"
+          >
+            {target ? (
+              <div className="relative aspect-[16/10] w-24 shrink-0 overflow-hidden rounded bg-[var(--surface-alt)]">
+                <CoverImage article={target} className="h-full w-full object-cover" width={200} height={125} />
+              </div>
+            ) : null}
+            <div className="min-w-0">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent-soft)]">
+                {category}
+              </span>
+              <h4 className="font-display text-base font-bold text-[var(--text)] group-hover:text-[var(--accent)] line-clamp-2">
+                {title}
+              </h4>
+            </div>
+          </AppLink>
+        );
+      })}
+    </div>
+  );
+}
+
+function ArticleContentWithInlineProducts({
+  article,
+  products,
+  settings,
+  allArticles = [],
+  onNavigate,
+}: {
+  article: Article;
+  products: Product[];
+  settings: Settings;
+  allArticles?: Article[];
+  onNavigate: (href: string) => void;
+}) {
+  const { sections, unassigned } = useMemo(
+    () => parseArticleSections(article.content, article.title, products),
+    [article.content, article.title, products],
+  );
+
+  const articlesMap = useMemo(() => new Map(allArticles.map((a) => [a.slug, a])), [allArticles]);
+  const adInsertionIndex = Math.min(3, Math.max(1, Math.floor(sections.length / 2)));
+
+  return (
+    <div className="article-body mt-7 text-[17px]">
+      {sections.map((sec, secIdx) => (
+        <Fragment key={secIdx}>
+          {sec.heading && <h2>{sec.heading.replace(/^##\s*/, "")}</h2>}
+
+          {sec.isFaq && sec.faqItems && sec.faqItems.length > 0 ? (
+            <FaqAccordion items={sec.faqItems} />
+          ) : sec.isRelated && sec.relatedSlugs && sec.relatedSlugs.length > 0 ? (
+            <RelatedGuidesGrid slugs={sec.relatedSlugs} articlesMap={articlesMap} onNavigate={onNavigate} />
+          ) : (
+            sec.blocks.map((block, bIdx) => {
+              if (block.startsWith("### ")) {
+                return <h3 key={bIdx}>{block.slice(4)}</h3>;
+              }
+              const lines = block
+                .split("\n")
+                .map((l) => l.trim())
+                .filter(Boolean);
+              if (lines.length > 0 && lines.every((l) => l.startsWith("- "))) {
+                return (
+                  <ul key={bIdx}>
+                    {lines.map((l, j) => (
+                      <li key={j}>
+                        <TextWithInternalLinks text={l.slice(2)} articlesMap={articlesMap} onNavigate={onNavigate} />
+                      </li>
+                    ))}
+                  </ul>
+                );
+              }
+              if (/^Price:\s*/i.test(block)) {
+                return (
+                  <p key={bIdx} className="text-sm font-medium text-[var(--text-muted)]">
+                    {block}
+                  </p>
+                );
+              }
+              return (
+                <p key={bIdx}>
+                  <TextWithInternalLinks text={block} articlesMap={articlesMap} onNavigate={onNavigate} />
+                </p>
+              );
+            })
+          )}
+
+          {sec.product && (
+            <InlineProductCard
+              product={sec.product}
+              tag={settings.amazonTag}
+              rank={sec.rank}
+              eager={sec.rank ? sec.rank <= 2 : false}
+            />
+          )}
+
+          {secIdx === adInsertionIndex && settings.adsEnabled && settings.inArticleAdCode && (
+            <div className="not-prose my-8">
+              <AdSlot
+                code={settings.inArticleAdCode}
+                enabled={settings.adsEnabled}
+                label="In-article advertisement"
+              />
+            </div>
+          )}
+        </Fragment>
+      ))}
+
+      {unassigned.length > 0 && (
+        <section aria-labelledby="additional-picks-heading" className="not-prose mt-10">
+          <h2
+            id="additional-picks-heading"
+            className="font-display border-b border-[var(--border-strong)] pb-3 text-2xl sm:text-3xl"
+          >
+            More Recommended Picks ({unassigned.length})
+          </h2>
+          <div className="mt-6 flex flex-col gap-6">
+            {unassigned.map((p, i) => (
+              <InlineProductCard
+                key={p.id}
+                product={p}
+                tag={settings.amazonTag}
+                rank={products.length - unassigned.length + i + 1}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      <p className="mt-8 text-xs leading-relaxed text-[var(--text-muted)]">
+        {settings.disclosure}{" "}
+        <AppLink href="/disclaimer/" onNavigate={onNavigate} className="underline underline-offset-2">
+          Pricing &amp; product disclaimer
+        </AppLink>
+      </p>
+    </div>
+  );
 }
 
 function scrollToId(id: string) {
@@ -357,7 +582,7 @@ function AdSlot({ code, enabled, label }: { code: string; enabled: boolean; labe
 function AffiliateButton({
   url,
   tag,
-  label = "Check on Amazon",
+  label = "Buy Now",
   className = "",
 }: {
   url: string;
@@ -426,74 +651,114 @@ function CoverImage({
 function ProductImage({
   product,
   className,
+  eager = false,
 }: {
   product: Pick<Product, "imageUrl" | "title">;
   className?: string;
+  eager?: boolean;
 }) {
   const [broken, setBroken] = useState(false);
   if (!product.imageUrl || broken) {
     return (
       <div
-        className={`flex items-center justify-center bg-[var(--surface-alt)] text-sm font-medium text-[var(--text-muted)] ${className ?? ""}`}
+        className={`flex w-full items-center justify-center bg-[var(--surface-alt)] text-sm font-medium text-[var(--text-muted)] ${className ? className : "aspect-[4/3]"}`}
         aria-hidden="true"
       >
         Product Photo
       </div>
     );
   }
-  const imgProps = responsiveImageProps(product.imageUrl, "(max-width: 640px) 90vw, 320px");
+  const imgProps = responsiveImageProps(product.imageUrl, "(max-width: 640px) 90vw, 360px");
   return (
     <img
       {...imgProps}
       alt={product.title}
       width={400}
-      height={400}
-      loading="lazy"
+      height={300}
+      loading={eager ? "eager" : "lazy"}
       decoding="async"
       onError={() => setBroken(true)}
-      className={`object-cover ${className ?? ""}`}
+      className={`object-contain object-center ${className ?? ""}`}
     />
   );
 }
 
-function ProductBox({ product, tag, rank }: { product: Product; tag: string; rank?: number }) {
+function InlineProductCard({
+  product,
+  tag,
+  rank,
+  eager = false,
+}: {
+  product: Product;
+  tag: string;
+  rank?: number;
+  eager?: boolean;
+}) {
   return (
-    <article className="flex flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-elevated)]">
-      <div className="relative bg-white">
-        <ProductImage product={product} className="aspect-[4/3] w-full" />
-        {(typeof rank === "number" || product.badge) && (
-          <div className="absolute left-3 top-3 flex flex-wrap gap-1.5">
-            {typeof rank === "number" && (
-              <span className="rounded-full bg-[var(--surface)]/95 px-2.5 py-1 text-[11px] font-bold text-[var(--text)] shadow-sm ring-1 ring-[var(--border)]">
-                #{rank}
-              </span>
-            )}
-            {product.badge && (
-              <span className="rounded-full bg-[var(--gold-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold-text)] shadow-sm ring-1 ring-amber-200">
-                {product.badge}
-              </span>
+    <aside
+      aria-label={`Product details: ${product.title}`}
+      className="not-prose my-7 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-elevated)]"
+    >
+      <div className="flex flex-col sm:flex-row">
+        {/* Consistent 4:3 image container with object-fit: contain on a clean light background */}
+        <div className="relative flex aspect-[4/3] w-full items-center justify-center bg-white p-3 sm:w-2/5 sm:shrink-0 sm:border-r sm:border-[var(--border)]">
+          <ProductImage
+            product={product}
+            eager={eager}
+            className="h-full w-full object-contain"
+          />
+          {(typeof rank === "number" || product.badge) && (
+            <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap gap-1.5">
+              {typeof rank === "number" && (
+                <span className="rounded-full bg-[var(--surface)]/95 px-2.5 py-1 text-[11px] font-bold text-[var(--text)] shadow-sm ring-1 ring-[var(--border)]">
+                  #{rank}
+                </span>
+              )}
+              {product.badge && (
+                <span className="rounded-full bg-[var(--gold-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold-text)] shadow-sm ring-1 ring-amber-200">
+                  {product.badge}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Product details and prominent Buy Now button */}
+        <div className="flex flex-1 flex-col justify-between p-5 sm:p-6">
+          <div>
+            <h3 className="font-display text-lg font-bold leading-snug text-[var(--text)] sm:text-xl">
+              {product.title}
+            </h3>
+            {product.shortNote && (
+              <p className="mt-2 text-sm leading-relaxed text-[var(--text-muted)]">{product.shortNote}</p>
             )}
           </div>
-        )}
-      </div>
-      <div className="flex flex-1 flex-col p-5">
-        <h3 className="font-display text-xl leading-snug text-[var(--text)]">{product.title}</h3>
-        {product.shortNote && (
-          <p className="mt-2 text-sm leading-relaxed text-[var(--text-muted)]">{product.shortNote}</p>
-        )}
-        <div className="mt-auto pt-4">
-          {product.price ? (
-            <p className="text-xs text-[var(--text-muted)]">
-              Listed price: <strong className="text-base font-bold text-[var(--text)]">{product.price}</strong>{" "}
-              <span>(subject to change)</span>
-            </p>
-          ) : (
-            <p className="text-xs font-medium text-[var(--text-muted)]">Check live price &amp; availability on Amazon</p>
-          )}
-          <AffiliateButton url={product.amazonUrl} tag={tag} className="mt-3 w-full" />
+
+          <div className="mt-5 border-t border-[var(--border)] pt-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                {product.price ? (
+                  <p className="text-xs text-[var(--text-muted)]">
+                    Listed price: <strong className="text-base font-bold text-[var(--text)]">{product.price}</strong>{" "}
+                    <span className="text-[11px]">(subject to change)</span>
+                  </p>
+                ) : (
+                  <p className="text-xs font-medium text-[var(--text-muted)]">Check live price on Amazon</p>
+                )}
+              </div>
+              <div>
+                <AffiliateButton
+                  url={product.amazonUrl}
+                  tag={tag}
+                  label="Buy Now"
+                  className="w-full sm:w-auto"
+                />
+              </div>
+            </div>
+          </div>
         </div>
       </div>
-    </article>
+    </aside>
   );
 }
 
@@ -987,6 +1252,363 @@ function SiteFooter({
 
 /* ---------------- public views ---------------- */
 
+function useResponsivePageSize(): number {
+  const [pageSize, setPageSize] = useState<number>(() => {
+    if (typeof window === "undefined") return 3;
+    const w = window.innerWidth;
+    if (w >= 1024) return 3;
+    if (w >= 640) return 2;
+    return 1;
+  });
+
+  useEffect(() => {
+    function onResize() {
+      const w = window.innerWidth;
+      let next = 1;
+      if (w >= 1024) next = 3;
+      else if (w >= 640) next = 2;
+      setPageSize((prev) => (prev !== next ? next : prev));
+    }
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  return pageSize;
+}
+
+function TrendingProductCard({
+  product,
+  tag,
+  onNavigate,
+}: {
+  product: FeaturedProduct;
+  tag: string;
+  onNavigate: (href: string) => void;
+}) {
+  return (
+    <article className="flex h-full flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-elevated)]">
+      <div className="relative flex h-[220px] w-full shrink-0 items-center justify-center border-b border-[var(--border)] bg-white p-3.5 sm:h-[240px] sm:p-4 lg:h-[280px]">
+        <ProductImage product={product} className="h-full w-full object-contain object-center" />
+        {product.badge && (
+          <span className="absolute left-3 top-3 rounded-full bg-[var(--gold-bg)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--gold-text)] ring-1 ring-amber-200 shadow-sm">
+            {product.badge}
+          </span>
+        )}
+      </div>
+      <div className="flex flex-1 flex-col p-4 sm:p-5">
+        <AppLink
+          href={articleHref(product.articleSlug)}
+          onNavigate={onNavigate}
+          className="line-clamp-1 text-xs font-bold uppercase tracking-[0.08em] text-[var(--accent-soft)] hover:underline"
+        >
+          From: {product.articleTitle}
+        </AppLink>
+        <h3 className="mt-1.5 line-clamp-3 font-display text-base font-bold leading-snug text-[var(--text)] sm:text-lg">
+          {product.title}
+        </h3>
+        {product.shortNote && (
+          <p className="mt-1.5 line-clamp-2 text-sm leading-relaxed text-[var(--text-muted)]">
+            {product.shortNote}
+          </p>
+        )}
+        <div className="mt-auto pt-4">
+          {product.price && (
+            <p className="mb-2 text-xs font-medium text-[var(--text-muted)]">
+              Listed: <strong className="font-bold text-[var(--text)]">{product.price}</strong>
+            </p>
+          )}
+          <AffiliateButton
+            url={product.amazonUrl}
+            tag={tag}
+            label="Buy Now"
+            className="w-full min-h-[42px] py-2 text-sm font-bold shadow-sm"
+          />
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function usePrefersReducedMotion(): boolean {
+  const [reducedMotion, setReducedMotion] = useState(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return false;
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const handler = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener("change", handler);
+    return () => mq.removeEventListener("change", handler);
+  }, []);
+
+  return reducedMotion;
+}
+
+function TrendingProductsCarousel({
+  products,
+  tag,
+  onNavigate,
+}: {
+  products: FeaturedProduct[];
+  tag: string;
+  onNavigate: (href: string) => void;
+}) {
+  const pageSize = useResponsivePageSize();
+  const reducedMotion = usePrefersReducedMotion();
+
+  // Partition products into slides (groups of pageSize)
+  const slides = useMemo(() => {
+    const list: FeaturedProduct[][] = [];
+    for (let i = 0; i < products.length; i += pageSize) {
+      list.push(products.slice(i, i + pageSize));
+    }
+    return list;
+  }, [products, pageSize]);
+
+  const totalPages = slides.length;
+
+  // Track index:
+  // When totalPages > 1:
+  // Index 0: Clone of Last Slide (S_{totalPages - 1})
+  // Index 1..totalPages: Real Slides (S_0 .. S_{totalPages - 1})
+  // Index totalPages + 1: Clone of First Slide (S_0)
+  // Starts at Index 1 (first real slide)
+  const [trackIndex, setTrackIndex] = useState(1);
+  const [withTransition, setWithTransition] = useState(true);
+  const isAnimatingRef = useRef(false);
+
+  // Pause states
+  const [isHovered, setIsHovered] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
+  const [isTabActive, setIsTabActive] = useState(() => {
+    if (typeof document === "undefined") return true;
+    return document.visibilityState === "visible";
+  });
+
+  // Action counter to restart the 5-second countdown on manual interaction
+  const [resetKey, setResetKey] = useState(0);
+
+  // Tab visibility listener
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      setIsTabActive(document.visibilityState === "visible");
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  // When pageSize changes (viewport breakpoint change), reset position cleanly
+  useEffect(() => {
+    setWithTransition(false);
+    setTrackIndex(1);
+    isAnimatingRef.current = false;
+  }, [pageSize]);
+
+  // Derive current display page (0-indexed for "Page X of Y")
+  const displayPage = useMemo(() => {
+    if (totalPages <= 0) return 0;
+    if (trackIndex === 0) return totalPages - 1;
+    if (trackIndex === totalPages + 1) return 0;
+    return Math.max(0, Math.min(totalPages - 1, trackIndex - 1));
+  }, [trackIndex, totalPages]);
+
+  // Advance to next slide
+  const handleNext = useCallback(() => {
+    if (totalPages <= 1) return;
+    if (isAnimatingRef.current) return;
+
+    if (reducedMotion) {
+      setWithTransition(false);
+      setTrackIndex((prev) => (prev >= totalPages ? 1 : prev + 1));
+      setResetKey((k) => k + 1);
+      return;
+    }
+
+    isAnimatingRef.current = true;
+    setWithTransition(true);
+    setTrackIndex((prev) => prev + 1);
+    setResetKey((k) => k + 1);
+  }, [totalPages, reducedMotion]);
+
+  // Move to previous slide
+  const handlePrev = useCallback(() => {
+    if (totalPages <= 1) return;
+    if (isAnimatingRef.current) return;
+
+    if (reducedMotion) {
+      setWithTransition(false);
+      setTrackIndex((prev) => (prev <= 1 ? totalPages : prev - 1));
+      setResetKey((k) => k + 1);
+      return;
+    }
+
+    isAnimatingRef.current = true;
+    setWithTransition(true);
+    setTrackIndex((prev) => prev - 1);
+    setResetKey((k) => k + 1);
+  }, [totalPages, reducedMotion]);
+
+  // Handle transition end for seamless infinite looping
+  const handleTransitionEnd = useCallback(
+    (e: React.TransitionEvent<HTMLDivElement>) => {
+      if (e.target !== e.currentTarget) return;
+
+      if (trackIndex === totalPages + 1) {
+        // Slid into Clone of First Slide -> snap silently to real First Slide (index 1)
+        setWithTransition(false);
+        setTrackIndex(1);
+      } else if (trackIndex === 0) {
+        // Slid into Clone of Last Slide -> snap silently to real Last Slide (index totalPages)
+        setWithTransition(false);
+        setTrackIndex(totalPages);
+      } else {
+        isAnimatingRef.current = false;
+      }
+    },
+    [trackIndex, totalPages],
+  );
+
+  // If transition was disabled for a snap, re-enable it on next render frame
+  useEffect(() => {
+    if (!withTransition && !reducedMotion) {
+      const id = requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          setWithTransition(true);
+          isAnimatingRef.current = false;
+        });
+      });
+      return () => cancelAnimationFrame(id);
+    }
+  }, [withTransition, reducedMotion]);
+
+  // 5-second automatic sliding timer
+  useEffect(() => {
+    // Requirements: Pause on hover, pause on focus, pause on inactive tab
+    if (isHovered || isFocused || !isTabActive || totalPages <= 1) {
+      return;
+    }
+
+    const timer = setInterval(() => {
+      handleNext();
+    }, 5000);
+
+    return () => clearInterval(timer);
+  }, [isHovered, isFocused, isTabActive, totalPages, resetKey, handleNext]);
+
+  // Keyboard navigation
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      handlePrev();
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      handleNext();
+    }
+  };
+
+  // Build items in track: [Clone of Last, Slide 0, Slide 1, ..., Slide M-1, Clone of First]
+  const trackSlides = useMemo(() => {
+    if (totalPages === 0) return [];
+    if (totalPages === 1) {
+      return [{ slide: slides[0]!, key: "slide-0", isClone: false }];
+    }
+    const lastSlide = slides[totalPages - 1]!;
+    const firstSlide = slides[0]!;
+    return [
+      { slide: lastSlide, key: "clone-last", isClone: true },
+      ...slides.map((s, idx) => ({ slide: s, key: `slide-${idx}`, isClone: false })),
+      { slide: firstSlide, key: "clone-first", isClone: true },
+    ];
+  }, [slides, totalPages]);
+
+  return (
+    <section
+      className="mt-14 outline-none"
+      aria-labelledby="finds-heading"
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+      onFocus={() => setIsFocused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) {
+          setIsFocused(false);
+        }
+      }}
+      role="region"
+      aria-roledescription="carousel"
+      aria-label="Trending Amazon Finds slider"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--border)] pb-3">
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h2 id="finds-heading" className="font-display text-2xl sm:text-3xl">
+            Trending Amazon Finds
+          </h2>
+          <AppLink
+            href="/affiliate-disclosure/"
+            onNavigate={onNavigate}
+            className="text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"
+          >
+            Affiliate disclosure
+          </AppLink>
+        </div>
+
+        {totalPages > 1 && (
+          <div className="flex items-center gap-2" role="group" aria-label="Trending products pagination">
+            <span className="mr-1 text-xs font-semibold text-[var(--text-muted)]" aria-live="polite">
+              Page {displayPage + 1} of {totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={handlePrev}
+              aria-label="Previous trending products"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-base font-bold text-[var(--text)] shadow-sm transition hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)]"
+            >
+              ←
+            </button>
+            <button
+              type="button"
+              onClick={handleNext}
+              aria-label="Next trending products"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-base font-bold text-[var(--text)] shadow-sm transition hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)]"
+            >
+              →
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="mt-7 overflow-hidden">
+        <div
+          className="flex"
+          style={{
+            transform: totalPages <= 1 ? "translateX(0%)" : `translateX(-${trackIndex * 100}%)`,
+            transition: withTransition && !reducedMotion ? "transform 500ms ease-in-out" : "none",
+          }}
+          onTransitionEnd={handleTransitionEnd}
+        >
+          {trackSlides.map((item) => (
+            <div key={item.key} className="w-full shrink-0 flex-none">
+              <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                {item.slide.map((p) => (
+                  <TrendingProductCard
+                    key={item.isClone ? `${item.key}-${p.id}` : p.id}
+                    product={p}
+                    tag={tag}
+                    onNavigate={onNavigate}
+                  />
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function HomeView({
   settings,
   articles,
@@ -1222,58 +1844,11 @@ function HomeView({
 
       {/* 4. Trending Amazon Finds (real DB products linked to published guides) */}
       {featuredProducts.length > 0 && (
-        <section className="mt-14" aria-labelledby="finds-heading">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] pb-3">
-            <h2 id="finds-heading" className="font-display text-2xl sm:text-3xl">
-              Trending Amazon Finds
-            </h2>
-            <AppLink
-              href="/affiliate-disclosure/"
-              onNavigate={onNavigate}
-              className="text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"
-            >
-              Affiliate disclosure
-            </AppLink>
-          </div>
-          <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-            {featuredProducts.map((p) => (
-              <article
-                key={p.id}
-                className="flex flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
-              >
-                <div className="relative bg-white">
-                  <ProductImage product={p} className="aspect-[4/3] w-full" />
-                  {p.badge && (
-                    <span className="absolute left-3 top-3 rounded-full bg-[var(--gold-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold-text)] ring-1 ring-amber-200">
-                      {p.badge}
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-1 flex-col p-5">
-                  <AppLink
-                    href={articleHref(p.articleSlug)}
-                    onNavigate={onNavigate}
-                    className="text-[11px] font-bold uppercase tracking-[0.12em] text-[var(--accent-soft)] hover:underline"
-                  >
-                    From: {p.articleTitle}
-                  </AppLink>
-                  <h3 className="mt-1.5 font-display text-xl leading-snug">{p.title}</h3>
-                  {p.shortNote && (
-                    <p className="mt-2 text-sm leading-relaxed text-[var(--text-muted)]">{p.shortNote}</p>
-                  )}
-                  <div className="mt-auto pt-4">
-                    {p.price ? (
-                      <p className="mb-3 text-xs text-[var(--text-muted)]">
-                        Listed price: <strong className="text-sm font-bold text-[var(--text)]">{p.price}</strong>
-                      </p>
-                    ) : null}
-                    <AffiliateButton url={p.amazonUrl} tag={settings.amazonTag} className="w-full" />
-                  </div>
-                </div>
-              </article>
-            ))}
-          </div>
-        </section>
+        <TrendingProductsCarousel
+          products={featuredProducts}
+          tag={settings.amazonTag}
+          onNavigate={onNavigate}
+        />
       )}
 
       {/* 5. Latest Articles */}
@@ -1719,12 +2294,14 @@ function ArticleView({
   slug,
   settings,
   popular,
+  allArticles = [],
   initialDetail,
   onNavigate,
 }: {
   slug: string;
   settings: Settings;
   popular: Article[];
+  allArticles?: Article[];
   initialDetail?: { slug: string; article: Article | null; products: Product[]; related: Article[] } | null;
   onNavigate: (href: string) => void;
 }) {
@@ -1871,35 +2448,13 @@ function ArticleView({
             <AdSlot code={settings.headerAdCode} enabled={settings.adsEnabled} label="Article top advertisement" />
           </div>
 
-          <div className="article-body mt-7 text-[17px]">{renderContent(article.content, article.title)}</div>
-
-          {products.length > 0 && (
-            <div className="my-8">
-              <AdSlot code={settings.inArticleAdCode} enabled={settings.adsEnabled} label="In-article advertisement" />
-            </div>
-          )}
-
-          {products.length > 0 && (
-            <section aria-labelledby="picks-heading" className="mt-10">
-              <h2
-                id="picks-heading"
-                className="font-display border-b border-[var(--border-strong)] pb-3 text-2xl sm:text-3xl"
-              >
-                Recommended Picks ({products.length})
-              </h2>
-              <div className="mt-6 grid gap-5 sm:grid-cols-2">
-                {products.map((p, i) => (
-                  <ProductBox key={p.id} product={p} tag={settings.amazonTag} rank={i + 1} />
-                ))}
-              </div>
-              <p className="mt-5 text-xs leading-relaxed text-[var(--text-muted)]">
-                {settings.disclosure}{" "}
-                <AppLink href="/disclaimer/" onNavigate={onNavigate} className="underline underline-offset-2">
-                  Pricing &amp; product disclaimer
-                </AppLink>
-              </p>
-            </section>
-          )}
+          <ArticleContentWithInlineProducts
+            article={article}
+            products={products}
+            settings={settings}
+            allArticles={allArticles}
+            onNavigate={onNavigate}
+          />
 
           {tags.length > 0 && (
             <div className="mt-10 flex flex-wrap gap-2" aria-label="Topics">
@@ -2302,7 +2857,7 @@ export function App() {
   });
   const picksQuery = useQuery({
     queryKey: ["featured-products"],
-    queryFn: () => api.getFeaturedProducts({ limit: 6 }),
+    queryFn: () => api.getFeaturedProducts({ limit: 48 }),
     enabled: route.kind === "home",
     initialData: ssrData?.featuredProducts ? { products: ssrData.featuredProducts } : undefined,
   });
@@ -2449,6 +3004,7 @@ export function App() {
             slug={route.slug}
             settings={settings}
             popular={popular}
+            allArticles={articles}
             initialDetail={ssrData?.articleDetail}
             onNavigate={navigate}
           />

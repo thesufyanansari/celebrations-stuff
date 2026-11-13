@@ -134,3 +134,11 @@ body {
     min-height: 2.5rem;
   }
 }
+
+/* FAQ Accordion Styling */
+details.faq-item summary::-webkit-details-marker {
+  display: none;
+}
+details.faq-item summary {
+  list-style: none;
+}

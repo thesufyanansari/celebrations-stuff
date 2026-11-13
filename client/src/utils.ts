@@ -51,3 +51,301 @@ export function responsiveImageProps(url: string, sizes: string): { src: string;
   return { src: url };
 }
 
+export interface ArticleProductLike {
+  id: number;
+  articleId?: number;
+  title: string;
+  imageUrl?: string;
+  price?: string;
+  shortNote?: string;
+  amazonUrl?: string;
+  badge?: string;
+  sortOrder?: number;
+}
+
+export interface FaqItem {
+  question: string;
+  answer: string;
+}
+
+export interface ArticleSection<T extends ArticleProductLike = ArticleProductLike> {
+  heading: string | null;
+  headingNumber: number | null;
+  headingTitle: string;
+  blocks: string[];
+  product?: T;
+  rank?: number;
+  isFaq?: boolean;
+  faqItems?: FaqItem[];
+  isRelated?: boolean;
+  relatedSlugs?: string[];
+}
+
+export interface ParsedArticleSections<T extends ArticleProductLike = ArticleProductLike> {
+  sections: ArticleSection<T>[];
+  unassigned: T[];
+}
+
+export function extractAsin(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const m = url.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
+  return m ? m[1]!.toUpperCase() : null;
+}
+
+export function extractInternalArticleSlugs(textOrBlocks: string | string[]): string[] {
+  const text = Array.isArray(textOrBlocks) ? textOrBlocks.join("\n") : textOrBlocks;
+  const matches = text.matchAll(/https?:\/\/(?:www\.)?celebrationsstuff\.com\/blog\/([a-z0-9-]+)\/?/gi);
+  const slugs: string[] = [];
+  const seen = new Set<string>();
+  for (const m of matches) {
+    const slug = m[1]?.toLowerCase();
+    if (slug && !seen.has(slug)) {
+      seen.add(slug);
+      slugs.push(slug);
+    }
+  }
+  return slugs;
+}
+
+export function slugToTitleFallback(slug: string): string {
+  return slug
+    .replace(/^(\d+)-/, "$1 ")
+    .replace(/-/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function parseFaqSection(blocks: string[]): FaqItem[] {
+  const items: FaqItem[] = [];
+  let currentQ: string | null = null;
+  let currentAnsLines: string[] = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (const line of lines) {
+      if (/^As an Amazon Associate/i.test(line) || /^Disclosure:/i.test(line)) {
+        continue;
+      }
+
+      const isQPrefix = /^Q[:.]\s*/i.test(line);
+      const isHeadingQ = /^###\s+/i.test(line);
+      const isQuestionMark = line.endsWith("?") && line.length < 220;
+
+      if (isQPrefix || isHeadingQ || isQuestionMark) {
+        if (currentQ) {
+          const ans = currentAnsLines.join("\n\n").trim();
+          if (ans) {
+            items.push({ question: currentQ, answer: ans });
+          }
+          currentAnsLines = [];
+        }
+        let cleanQ = line;
+        if (isQPrefix) cleanQ = cleanQ.replace(/^Q[:.]\s*/i, "");
+        if (isHeadingQ) cleanQ = cleanQ.replace(/^###\s*/, "");
+        currentQ = cleanQ.trim();
+      } else {
+        let cleanA = line;
+        if (/^A[:.]\s*/i.test(cleanA)) cleanA = cleanA.replace(/^A[:.]\s*/i, "");
+        if (currentQ) {
+          currentAnsLines.push(cleanA.trim());
+        }
+      }
+    }
+  }
+
+  if (currentQ) {
+    const ans = currentAnsLines.join("\n\n").trim();
+    if (ans) {
+      items.push({ question: currentQ, answer: ans });
+    }
+  }
+
+  return items;
+}
+
+export function canonicalizeTitle(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[''""`]/g, "")
+    .replace(/[^a-z0-9]/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+export function matchSectionToProduct<T extends ArticleProductLike>(
+  headingText: string,
+  articleProducts: T[],
+  usedProductIds: Set<number>,
+): T | null {
+  const cleanHeading = headingText.replace(/^#+\s*/, "").trim();
+  const numMatch = cleanHeading.match(/^(\d+)\.\s*(.*)$/);
+  const headingNumber = numMatch ? parseInt(numMatch[1], 10) : null;
+  const headingTitle = numMatch ? numMatch[2].trim() : cleanHeading;
+  const canonHeading = canonicalizeTitle(headingTitle);
+
+  const availableProducts = articleProducts.filter((p) => !usedProductIds.has(p.id));
+
+  // Strategy 1: Heading number AND title match (most specific & stable)
+  if (headingNumber !== null) {
+    const candidate = availableProducts.find((p) => {
+      const canonProd = canonicalizeTitle(p.title);
+      const isTitleMatch =
+        canonProd === canonHeading ||
+        canonProd.startsWith(canonHeading) ||
+        canonHeading.startsWith(canonProd);
+      const sort = typeof p.sortOrder === "number" ? p.sortOrder : -1;
+      const idx = articleProducts.indexOf(p);
+      const isNumMatch = sort === headingNumber - 1 || idx === headingNumber - 1;
+      return isTitleMatch && isNumMatch;
+    });
+    if (candidate) return candidate;
+  }
+
+  // Strategy 2: Exact canonical title match
+  const exactTitleMatch = availableProducts.find((p) => canonicalizeTitle(p.title) === canonHeading);
+  if (exactTitleMatch) return exactTitleMatch;
+
+  // Strategy 3: Substring title match (only if title length is meaningful)
+  const partialTitleMatch = availableProducts.find((p) => {
+    const canonProd = canonicalizeTitle(p.title);
+    return (
+      canonProd.length > 10 &&
+      canonHeading.length > 10 &&
+      (canonProd.startsWith(canonHeading) || canonHeading.startsWith(canonProd))
+    );
+  });
+  if (partialTitleMatch) return partialTitleMatch;
+
+  // Strategy 4: Numbered match with word overlap (e.g. if title is slightly rephrased in heading)
+  if (headingNumber !== null) {
+    const numCandidate = availableProducts.find((p) => {
+      const sort = typeof p.sortOrder === "number" ? p.sortOrder : -1;
+      const idx = articleProducts.indexOf(p);
+      return sort === headingNumber - 1 || idx === headingNumber - 1;
+    });
+    if (numCandidate) {
+      const headingWords = new Set(canonHeading.split(" ").filter((w) => w.length > 2));
+      const prodWords = new Set(canonicalizeTitle(numCandidate.title).split(" ").filter((w) => w.length > 2));
+      if (headingWords.size > 0 && prodWords.size > 0) {
+        let common = 0;
+        for (const w of headingWords) {
+          if (prodWords.has(w)) common++;
+        }
+        if (common >= Math.min(2, headingWords.size)) {
+          return numCandidate;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function parseArticleSections<T extends ArticleProductLike>(
+  content: string,
+  articleTitle: string,
+  articleProducts: T[],
+): ParsedArticleSections<T> {
+  const rawBlocks = content
+    .split(/\n\s*\n/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  // Skip leading duplicate ## <Article Title> if present
+  if (rawBlocks.length > 0 && rawBlocks[0].startsWith("## ")) {
+    const headingText = rawBlocks[0].slice(3).trim().toLowerCase();
+    if (headingText === articleTitle.trim().toLowerCase()) {
+      rawBlocks.shift();
+    }
+  }
+
+  const sections: ArticleSection<T>[] = [];
+  let currentSection: ArticleSection<T> = {
+    heading: null,
+    headingNumber: null,
+    headingTitle: "",
+    blocks: [],
+  };
+
+  for (const block of rawBlocks) {
+    if (block.startsWith("## ")) {
+      // If the block contains multiple lines, the first line is the heading
+      const lines = block
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const headingLine = lines[0]!;
+      const remainingLines = lines.slice(1);
+
+      if (currentSection.heading !== null || currentSection.blocks.length > 0) {
+        sections.push(currentSection);
+      }
+
+      const cleanHeading = headingLine.replace(/^##\s*/, "").trim();
+      const numMatch = cleanHeading.match(/^(\d+)\.\s*(.*)$/);
+      currentSection = {
+        heading: headingLine,
+        headingNumber: numMatch ? parseInt(numMatch[1], 10) : null,
+        headingTitle: numMatch ? numMatch[2].trim() : cleanHeading,
+        blocks: remainingLines.length > 0 ? [remainingLines.join("\n")] : [],
+      };
+    } else {
+      currentSection.blocks.push(block);
+    }
+  }
+
+  if (currentSection.heading !== null || currentSection.blocks.length > 0) {
+    sections.push(currentSection);
+  }
+
+  // Tag FAQ, related guides sections, and match products
+  const usedProductIds = new Set<number>();
+  let rankCounter = 0;
+  for (const section of sections) {
+    const headingClean = (section.headingTitle || "").toLowerCase();
+    if (
+      section.heading &&
+      (headingClean.includes("frequently asked questions") ||
+        headingClean === "faq" ||
+        headingClean.startsWith("faq"))
+    ) {
+      section.isFaq = true;
+      section.faqItems = parseFaqSection(section.blocks);
+    } else if (
+      section.heading &&
+      (/^(?:more|related)\s+.*(?:ideas|guides|picks|decor|fashion|gifts|stuff)/i.test(section.headingTitle) ||
+        extractInternalArticleSlugs(section.blocks).length > 0)
+    ) {
+      const slugs = extractInternalArticleSlugs(section.blocks);
+      if (slugs.length > 0) {
+        section.isRelated = true;
+        section.relatedSlugs = slugs;
+      }
+    }
+
+    if (section.heading && !section.isFaq && !section.isRelated) {
+      const matched = matchSectionToProduct(section.heading, articleProducts, usedProductIds);
+      if (matched) {
+        usedProductIds.add(matched.id);
+        rankCounter++;
+        section.product = matched;
+        section.rank = section.headingNumber ?? rankCounter;
+        // Clean out raw markdown image or link blocks if present in content
+        section.blocks = section.blocks.filter((b) => {
+          const trimmed = b.trim();
+          if (/^!\[.*?\]\(.*?\)$/.test(trimmed)) return false;
+          if (/^\[(Buy Now|Check on Amazon|Check out|View on Amazon).*?\]\(.*?\)$/i.test(trimmed)) return false;
+          return true;
+        });
+      }
+    }
+  }
+
+  const unassigned = articleProducts.filter((p) => !usedProductIds.has(p.id));
+
+  return { sections, unassigned };
+}
+
+
