@@ -38,20 +38,43 @@ export const articles = mysqlTable(
   (t) => [uniqueIndex("articles_slug_unique").on(t.slug)],
 );
 
-export const products = mysqlTable("products", {
-  id: int("id").autoincrement().primaryKey(),
-  articleId: int("article_id")
-    .notNull()
-    .references(() => articles.id, { onDelete: "cascade" }),
-  title: varchar("title", { length: 200 }).notNull(),
-  imageUrl: varchar("image_url", { length: 2000 }).notNull().default(""),
-  price: varchar("price", { length: 40 }).notNull().default(""),
-  shortNote: varchar("short_note", { length: 280 }).notNull().default(""),
-  amazonUrl: varchar("amazon_url", { length: 2000 }).notNull().default(""),
-  badge: varchar("badge", { length: 40 }).notNull().default(""),
-  sortOrder: int("sort_order").notNull().default(0),
-  createdAt: datetime("created_at").notNull(),
-});
+export const products = mysqlTable(
+  "products",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    asin: varchar("asin", { length: 20 }),
+    articleId: int("article_id").references(() => articles.id, { onDelete: "cascade" }),
+    title: varchar("title", { length: 200 }).notNull(),
+    imageUrl: varchar("image_url", { length: 2000 }).notNull().default(""),
+    price: varchar("price", { length: 40 }).notNull().default(""),
+    shortNote: varchar("short_note", { length: 280 }).notNull().default(""),
+    amazonUrl: varchar("amazon_url", { length: 2000 }).notNull().default(""),
+    badge: varchar("badge", { length: 40 }).notNull().default(""),
+    sortOrder: int("sort_order").notNull().default(0),
+    createdAt: datetime("created_at").notNull(),
+  },
+  (t) => [uniqueIndex("products_asin_unique").on(t.asin)],
+);
+
+export const articleProducts = mysqlTable(
+  "article_products",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    articleId: int("article_id")
+      .notNull()
+      .references(() => articles.id, { onDelete: "cascade" }),
+    productId: int("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    sortOrder: int("sort_order").notNull().default(0),
+    shortNote: varchar("short_note", { length: 280 }).notNull().default(""),
+    badge: varchar("badge", { length: 40 }).notNull().default(""),
+    createdAt: datetime("created_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("article_products_article_product_unique").on(t.articleId, t.productId),
+  ],
+);
 
 export const contactMessages = mysqlTable("contact_messages", {
   id: int("id").autoincrement().primaryKey(),
@@ -106,9 +129,15 @@ export const sessions = mysqlTable("sessions", {
 
 export const articlesRelations = relations(articles, ({ many }) => ({
   products: many(products),
+  articleProducts: many(articleProducts),
 }));
-export const productsRelations = relations(products, ({ one }) => ({
+export const productsRelations = relations(products, ({ one, many }) => ({
   article: one(articles, { fields: [products.articleId], references: [articles.id] }),
+  articleProducts: many(articleProducts),
+}));
+export const articleProductsRelations = relations(articleProducts, ({ one }) => ({
+  article: one(articles, { fields: [articleProducts.articleId], references: [articles.id] }),
+  product: one(products, { fields: [articleProducts.productId], references: [products.id] }),
 }));
 export const sessionsRelations = relations(sessions, ({ one }) => ({
   admin: one(adminUsers, { fields: [sessions.adminId], references: [adminUsers.id] }),

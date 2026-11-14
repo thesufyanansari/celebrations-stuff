@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, type ApiResponse } from "./api";
 import { PRIMARY_TAXONOMY, ALL_TAXONOMY_CATEGORIES, articleHref } from "./taxonomy";
-import { formatDate, withTag } from "./utils";
+import { formatDate, extractAsin, withTag } from "./utils";
 
 type Settings = ApiResponse<typeof api, "getSettings">["settings"];
 type Product = ApiResponse<typeof api, "getArticle">["products"][number];
@@ -67,16 +67,71 @@ function ProductEditor({
   tag: string;
 }) {
   const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useState<"library" | "new">("library");
+  const [searchQuery, setSearchQuery] = useState("");
   const [form, setForm] = useState({ title: "", imageUrl: "", price: "", shortNote: "", amazonUrl: "", badge: "" });
   const [editing, setEditing] = useState<Product | null>(null);
+  const [duplicateMatch, setDuplicateMatch] = useState<{ id: number; title: string; asin?: string; imageUrl: string } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["edit-article", articleId] });
     queryClient.invalidateQueries({ queryKey: ["admin-articles"] });
     queryClient.invalidateQueries({ queryKey: ["public-articles"] });
     queryClient.invalidateQueries({ queryKey: ["featured-products"] });
+    queryClient.invalidateQueries({ queryKey: ["catalog-products"] });
   };
 
+  const showNotice = (msg: string) => {
+    setNotice(msg);
+    setTimeout(() => setNotice(null), 4000);
+  };
+
+  // Search catalog
+  const catalogQuery = useQuery({
+    queryKey: ["catalog-products", searchQuery],
+    queryFn: () => api.searchCatalogProducts({ search: searchQuery.trim(), limit: 30 }),
+  });
+
+  // Link existing product from library
+  const link = useMutation({
+    mutationFn: async ({ productId, shortNote, badge }: { productId: number; shortNote?: string; badge?: string }) =>
+      await api.linkProductToArticle({ articleId, productId, shortNote, badge }),
+    onSuccess: () => {
+      showNotice("Product attached to this article.");
+      invalidate();
+    },
+  });
+
+  // Unlink product from article
+  const unlink = useMutation({
+    mutationFn: async (productId: number) =>
+      await api.unlinkProductFromArticle({ articleId, productId }),
+    onSuccess: () => {
+      showNotice("Product removed from article (still saved in product library).");
+      invalidate();
+    },
+  });
+
+  // Reorder products in article
+  const reorder = useMutation({
+    mutationFn: async (items: Array<{ productId: number; sortOrder: number }>) =>
+      await api.reorderArticleProducts({ articleId, items }),
+    onSuccess: invalidate,
+  });
+
+  const moveProduct = (index: number, direction: "up" | "down") => {
+    const target = direction === "up" ? index - 1 : index + 1;
+    if (target < 0 || target >= products.length) return;
+    const reordered = [...products];
+    const item = reordered[index]!;
+    reordered.splice(index, 1);
+    reordered.splice(target, 0, item);
+    const payload = reordered.map((p, idx) => ({ productId: p.id, sortOrder: idx }));
+    reorder.mutate(payload);
+  };
+
+  // Save (create new or edit existing)
   const save = useMutation({
     mutationFn: async () =>
       await api.saveProduct({
@@ -93,176 +148,405 @@ function ProductEditor({
     onSuccess: () => {
       setForm({ title: "", imageUrl: "", price: "", shortNote: "", amazonUrl: "", badge: "" });
       setEditing(null);
+      setDuplicateMatch(null);
+      showNotice("Product saved successfully.");
       invalidate();
     },
   });
 
-  const remove = useMutation({
-    mutationFn: async (id: number) => await api.deleteProduct({ id }),
-    onSuccess: invalidate,
-  });
+  // Real-time duplicate ASIN detection when creating new product
+  useEffect(() => {
+    if (editing) return;
+    const asin = extractAsin(form.amazonUrl);
+    if (!asin) {
+      setDuplicateMatch(null);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.searchCatalogProducts({ search: asin, limit: 1 });
+        const match = res.products.find((p) => (p.asin && p.asin.toUpperCase() === asin) || extractAsin(p.amazonUrl) === asin);
+        if (match) {
+          setDuplicateMatch({ id: match.id, title: match.title, asin: match.asin || asin, imageUrl: match.imageUrl });
+        } else {
+          setDuplicateMatch(null);
+        }
+      } catch {
+        setDuplicateMatch(null);
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [form.amazonUrl, editing]);
 
+  const attachedIds = new Set(products.map((p) => p.id));
   const previewUrl = form.amazonUrl.trim() ? withTag(form.amazonUrl.trim(), tag) : "";
 
   return (
     <section className="mt-8 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-sm sm:p-5">
-      <h3 className="font-display text-xl">Products in this article ({products.length})</h3>
-      <p className="mt-1 text-sm text-[var(--text-muted)]">
-        Keep each note to 1–2 short lines. Your Amazon tag <strong>{tag}</strong> is appended automatically.
-      </p>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="font-display text-xl">Attached Products ({products.length})</h3>
+        <span className="text-xs text-[var(--text-muted)]">
+          Centralized product library — products can be reused across multiple articles.
+        </span>
+      </div>
 
-      {products.length > 0 && (
+      {notice && (
+        <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800">
+          ✓ {notice}
+        </div>
+      )}
+
+      {products.length > 0 ? (
         <ul className="mt-4 divide-y divide-[var(--border)]">
-          {products.map((p, i) => (
-            <li key={p.id} className="flex items-center gap-3 py-3">
-              <AdminProductThumb product={p} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-semibold">
-                  {i + 1}. {p.title}
-                </span>
-                <span className="block truncate text-xs text-[var(--text-muted)]">
-                  {p.price || "No price"} · {p.amazonUrl ? "Amazon link set" : "No Amazon link yet"}
-                </span>
-              </span>
+          {products.map((p, i) => {
+            const asin = p.asin || extractAsin(p.amazonUrl);
+            return (
+              <li key={p.id} className="flex flex-wrap items-center gap-3 py-3">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={i === 0 || reorder.isPending}
+                    onClick={() => moveProduct(i, "up")}
+                    className="flex h-7 w-7 items-center justify-center rounded border border-[var(--border)] text-xs text-[var(--text-muted)] hover:bg-[var(--surface-alt)] disabled:opacity-30"
+                    title="Move up"
+                  >
+                    ▲
+                  </button>
+                  <button
+                    type="button"
+                    disabled={i === products.length - 1 || reorder.isPending}
+                    onClick={() => moveProduct(i, "down")}
+                    className="flex h-7 w-7 items-center justify-center rounded border border-[var(--border)] text-xs text-[var(--text-muted)] hover:bg-[var(--surface-alt)] disabled:opacity-30"
+                    title="Move down"
+                  >
+                    ▼
+                  </button>
+                </div>
+                <AdminProductThumb product={p} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-sm font-semibold">
+                      {i + 1}. {p.title}
+                    </span>
+                    {asin && (
+                      <span className="shrink-0 rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
+                        {asin}
+                      </span>
+                    )}
+                    {p.badge && (
+                      <span className="shrink-0 rounded-full bg-[var(--gold-bg)] px-2 py-0.5 text-[10px] font-bold text-[var(--gold-text)]">
+                        {p.badge}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                    {p.price || "No price"} · {p.shortNote ? `“${p.shortNote}”` : "No custom note"}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(p);
+                      setForm({
+                        title: p.title,
+                        imageUrl: p.imageUrl,
+                        price: p.price,
+                        shortNote: p.shortNote,
+                        amazonUrl: p.amazonUrl,
+                        badge: p.badge,
+                      });
+                      setActiveTab("new");
+                    }}
+                    className="rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-bold hover:border-[var(--border-strong)]"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => unlink.mutate(p.id)}
+                    disabled={unlink.isPending}
+                    className="rounded-full border border-red-200 px-3 py-1.5 text-xs font-bold text-[var(--danger)] hover:bg-[var(--danger-bg)]"
+                    title="Remove this product from this article (keeps it in product library)"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="mt-3 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-alt)] p-4 text-center text-sm text-[var(--text-muted)]">
+          No products attached to this article yet. Attach existing products from your library or create a new one below.
+        </p>
+      )}
+
+      {/* Tabs */}
+      <div className="mt-6 border-b border-[var(--border)] pb-2 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab("library");
+            setEditing(null);
+          }}
+          className={`px-3 py-1.5 text-sm font-bold rounded-lg transition-colors ${
+            activeTab === "library"
+              ? "bg-[var(--text)] text-white"
+              : "bg-[var(--surface-alt)] text-[var(--text-muted)] hover:text-[var(--text)]"
+          }`}
+        >
+          🔍 Browse / Search Product Library
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("new")}
+          className={`px-3 py-1.5 text-sm font-bold rounded-lg transition-colors ${
+            activeTab === "new"
+              ? "bg-[var(--text)] text-white"
+              : "bg-[var(--surface-alt)] text-[var(--text-muted)] hover:text-[var(--text)]"
+          }`}
+        >
+          {editing ? `✏️ Editing Attached Product` : `➕ Create New Product`}
+        </button>
+      </div>
+
+      {activeTab === "library" && (
+        <div className="mt-4">
+          <div className="flex items-center gap-2">
+            <input
+              type="search"
+              className={inputCls}
+              placeholder="Search library by product name, ASIN (e.g. B08N5WRWNW), or URL..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="rounded-xl border border-[var(--border)] px-3 py-2.5 text-xs font-bold hover:bg-[var(--surface-alt)]"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <div className="mt-3">
+            {catalogQuery.isLoading ? (
+              <p className="py-6 text-center text-xs text-[var(--text-muted)]">Loading product catalog…</p>
+            ) : catalogQuery.data?.products && catalogQuery.data.products.length > 0 ? (
+              <div className="grid gap-2 sm:grid-cols-2">
+                {catalogQuery.data.products.map((item) => {
+                  const isAttached = attachedIds.has(item.id);
+                  const itemAsin = item.asin || extractAsin(item.amazonUrl);
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-3"
+                    >
+                      <AdminProductThumb product={item} />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-bold">{item.title}</div>
+                        <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                          {itemAsin && <span className="font-mono text-[10px] text-stone-500">{itemAsin}</span>}
+                          {item.price && <span>{item.price}</span>}
+                          {item.usageCount !== undefined && (
+                            <span>· {item.usageCount} {item.usageCount === 1 ? "article" : "articles"}</span>
+                          )}
+                        </div>
+                      </div>
+                      {isAttached ? (
+                        <span className="shrink-0 rounded-full bg-emerald-100 px-2.5 py-1 text-[11px] font-bold text-emerald-800">
+                          ✓ Attached
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={link.isPending}
+                          onClick={() => link.mutate({ productId: item.id })}
+                          className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1.5 text-xs font-bold text-white hover:bg-[var(--accent-dark)] disabled:opacity-50"
+                        >
+                          + Attach
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="py-6 text-center text-xs text-[var(--text-muted)]">
+                {searchQuery ? "No products matching your search." : "No products found in the library."}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === "new" && (
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-4">
+          <div className="flex items-center justify-between">
+            <h4 className="text-sm font-bold">{editing ? `Editing: ${editing.title}` : "Create a new product"}</h4>
+            {editing && (
               <button
                 type="button"
                 onClick={() => {
-                  setEditing(p);
-                  setForm({
-                    title: p.title,
-                    imageUrl: p.imageUrl,
-                    price: p.price,
-                    shortNote: p.shortNote,
-                    amazonUrl: p.amazonUrl,
-                    badge: p.badge,
-                  });
+                  setEditing(null);
+                  setForm({ title: "", imageUrl: "", price: "", shortNote: "", amazonUrl: "", badge: "" });
+                  setActiveTab("library");
                 }}
-                className="rounded-full border border-[var(--border)] px-3.5 py-2 text-xs font-bold hover:border-[var(--border-strong)]"
+                className="text-xs font-semibold text-[var(--text-muted)] underline hover:text-[var(--text)]"
               >
-                Edit
+                Cancel &amp; return to library
               </button>
-              <button
-                type="button"
-                onClick={() => remove.mutate(p.id)}
-                disabled={remove.isPending}
-                className="rounded-full border border-red-300 px-3.5 py-2 text-xs font-bold text-[var(--danger)] hover:bg-[var(--danger-bg)]"
-                aria-label={`Delete product ${p.title}`}
-              >
-                Delete
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
+            )}
+          </div>
 
-      <div className="mt-5 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-4">
-        <h4 className="text-sm font-bold">{editing ? `Editing: ${editing.title}` : "Add a product"}</h4>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
-          <div className="sm:col-span-2">
-            <label className={labelCls} htmlFor="p-title">
-              Product name *
-            </label>
-            <input
-              id="p-title"
-              className={inputCls}
-              value={form.title}
-              onChange={(e) => setForm({ ...form, title: e.target.value })}
-              placeholder="e.g. Ninja Air Fryer XL 5.5 Qt"
-            />
+          {/* Real-time duplicate ASIN detection warning */}
+          {!editing && duplicateMatch && (
+            <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+              <div className="flex items-center gap-2 font-bold">
+                <span>⚠️ Product already exists in library:</span>
+                <span className="font-mono">{duplicateMatch.asin}</span>
+              </div>
+              <p className="mt-1">
+                <strong>{duplicateMatch.title}</strong> is already in your shared product database.
+              </p>
+              <div className="mt-2 flex items-center gap-2">
+                {attachedIds.has(duplicateMatch.id) ? (
+                  <span className="font-semibold text-emerald-700">✓ This product is already attached to this article.</span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      link.mutate({
+                        productId: duplicateMatch.id,
+                        shortNote: form.shortNote.trim(),
+                        badge: form.badge.trim(),
+                      });
+                      setForm({ title: "", imageUrl: "", price: "", shortNote: "", amazonUrl: "", badge: "" });
+                      setDuplicateMatch(null);
+                    }}
+                    className="rounded-full bg-amber-700 px-3 py-1 font-bold text-white hover:bg-amber-800"
+                  >
+                    Attach Existing Product to this Article
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className={labelCls} htmlFor="p-title">
+                Product name *
+              </label>
+              <input
+                id="p-title"
+                className={inputCls}
+                value={form.title}
+                onChange={(e) => setForm({ ...form, title: e.target.value })}
+                placeholder="e.g. Ninja Air Fryer XL 5.5 Qt"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className={labelCls} htmlFor="p-url">
+                Amazon product link *
+              </label>
+              <input
+                id="p-url"
+                className={inputCls}
+                value={form.amazonUrl}
+                onChange={(e) => setForm({ ...form, amazonUrl: e.target.value })}
+                placeholder="https://www.amazon.com/dp/B08N5WRWNW"
+                inputMode="url"
+              />
+              {previewUrl && <p className="mt-1 break-all text-xs text-[var(--text-muted)]">Tagged URL: {previewUrl}</p>}
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="p-price">
+                Price (optional)
+              </label>
+              <input
+                id="p-price"
+                className={inputCls}
+                value={form.price}
+                onChange={(e) => setForm({ ...form, price: e.target.value })}
+                placeholder="$49.99"
+              />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="p-badge">
+                Badge (optional)
+              </label>
+              <input
+                id="p-badge"
+                className={inputCls}
+                value={form.badge}
+                onChange={(e) => setForm({ ...form, badge: e.target.value })}
+                placeholder="Best Value / Editor's Pick"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className={labelCls} htmlFor="p-img">
+                Product image URL (optional)
+              </label>
+              <input
+                id="p-img"
+                className={inputCls}
+                value={form.imageUrl}
+                onChange={(e) => setForm({ ...form, imageUrl: e.target.value })}
+                placeholder="https://m.media-amazon.com/images/..."
+                inputMode="url"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className={labelCls} htmlFor="p-note">
+                Article-specific short note (1–2 lines)
+              </label>
+              <input
+                id="p-note"
+                className={inputCls}
+                value={form.shortNote}
+                onChange={(e) => setForm({ ...form, shortNote: e.target.value })}
+                placeholder="e.g. Even heating, dishwasher-safe parts, ideal for everyday kitchens."
+                maxLength={280}
+              />
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                Custom note shown specifically for this recommendation in this article.
+              </p>
+            </div>
           </div>
-          <div className="sm:col-span-2">
-            <label className={labelCls} htmlFor="p-url">
-              Amazon product link *
-            </label>
-            <input
-              id="p-url"
-              className={inputCls}
-              value={form.amazonUrl}
-              onChange={(e) => setForm({ ...form, amazonUrl: e.target.value })}
-              placeholder="https://www.amazon.com/dp/..."
-              inputMode="url"
-            />
-            {previewUrl && <p className="mt-1 break-all text-xs text-[var(--text-muted)]">Tagged URL: {previewUrl}</p>}
-          </div>
-          <div>
-            <label className={labelCls} htmlFor="p-price">
-              Price (optional)
-            </label>
-            <input
-              id="p-price"
-              className={inputCls}
-              value={form.price}
-              onChange={(e) => setForm({ ...form, price: e.target.value })}
-              placeholder="$49.99"
-            />
-          </div>
-          <div>
-            <label className={labelCls} htmlFor="p-badge">
-              Badge (optional)
-            </label>
-            <input
-              id="p-badge"
-              className={inputCls}
-              value={form.badge}
-              onChange={(e) => setForm({ ...form, badge: e.target.value })}
-              placeholder="Best Value / Compact Pick"
-            />
-          </div>
-          <div className="sm:col-span-2">
-            <label className={labelCls} htmlFor="p-img">
-              Product image URL (optional)
-            </label>
-            <input
-              id="p-img"
-              className={inputCls}
-              value={form.imageUrl}
-              onChange={(e) => setForm({ ...form, imageUrl: e.target.value })}
-              placeholder="https://..."
-              inputMode="url"
-            />
-          </div>
-          <div className="sm:col-span-2">
-            <label className={labelCls} htmlFor="p-note">
-              Short note — 1–2 lines only
-            </label>
-            <input
-              id="p-note"
-              className={inputCls}
-              value={form.shortNote}
-              onChange={(e) => setForm({ ...form, shortNote: e.target.value })}
-              placeholder="e.g. Even heating, dishwasher-safe parts, ideal for everyday kitchens."
-              maxLength={280}
-            />
-          </div>
-        </div>
-        <div className="mt-4 flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={!form.title.trim() || save.isPending}
-            onClick={() => save.mutate()}
-            className="rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white hover:bg-[var(--accent-dark)] disabled:opacity-50"
-          >
-            {save.isPending ? "Saving…" : editing ? "Save product" : "Add product"}
-          </button>
-          {editing && (
+          <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => {
-                setEditing(null);
-                setForm({ title: "", imageUrl: "", price: "", shortNote: "", amazonUrl: "", badge: "" });
-              }}
-              className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-2.5 text-sm font-bold"
+              disabled={!form.title.trim() || save.isPending}
+              onClick={() => save.mutate()}
+              className="rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white hover:bg-[var(--accent-dark)] disabled:opacity-50"
             >
-              Cancel edit
+              {save.isPending ? "Saving…" : editing ? "Save changes" : "Create & attach product"}
             </button>
+            {editing && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditing(null);
+                  setForm({ title: "", imageUrl: "", price: "", shortNote: "", amazonUrl: "", badge: "" });
+                  setActiveTab("library");
+                }}
+                className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-2.5 text-sm font-bold"
+              >
+                Cancel edit
+              </button>
+            )}
+          </div>
+          {save.isError && (
+            <p role="alert" className="mt-2 text-sm font-medium text-[var(--danger)]">
+              {save.error instanceof ApiError ? save.error.message : "Could not save the product. Try again."}
+            </p>
           )}
         </div>
-        {save.isError && (
-          <p role="alert" className="mt-2 text-sm font-medium text-[var(--danger)]">
-            {save.error instanceof ApiError ? save.error.message : "Could not save the product. Try again."}
-          </p>
-        )}
-      </div>
+      )}
     </section>
   );
 }

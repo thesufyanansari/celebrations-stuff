@@ -55,6 +55,21 @@ export interface Product {
   amazonUrl: string;
   badge: string;
   sortOrder: number;
+  asin?: string;
+}
+
+export interface CatalogProduct extends Product {
+  usageCount?: number;
+}
+
+export interface ListCatalogProductsResponse {
+  products: CatalogProduct[];
+}
+
+export interface LinkProductResponse {
+  linked: boolean;
+  productId: number;
+  articleId: number;
 }
 
 export interface FeaturedProduct extends Product {
@@ -294,6 +309,45 @@ export const api = {
 
   deleteProduct(args: { id: number }): Promise<OkResponse> {
     return request<OkResponse>(`/api/admin/products/${args.id}`, { method: "DELETE" });
+  },
+
+  // -- admin: catalog & product reuse --
+  searchCatalogProducts(
+    args: { search?: string; limit?: number; offset?: number } = {},
+  ): Promise<ListCatalogProductsResponse> {
+    return request<ListCatalogProductsResponse>(
+      `/api/admin/products${queryString({ search: args.search, limit: args.limit, offset: args.offset })}`,
+    );
+  },
+
+  linkProductToArticle(args: {
+    articleId: number;
+    productId: number;
+    shortNote?: string;
+    badge?: string;
+  }): Promise<LinkProductResponse> {
+    const { articleId, ...rest } = args;
+    return request<LinkProductResponse>(`/api/admin/articles/${articleId}/products`, {
+      method: "POST",
+      body: JSON.stringify(rest),
+    });
+  },
+
+  unlinkProductFromArticle(args: { articleId: number; productId: number }): Promise<OkResponse> {
+    return request<OkResponse>(`/api/admin/articles/${args.articleId}/products/${args.productId}`, {
+      method: "DELETE",
+    });
+  },
+
+  reorderArticleProducts(args: {
+    articleId: number;
+    items: Array<{ productId: number; sortOrder: number; shortNote?: string; badge?: string }>;
+  }): Promise<OkResponse> {
+    const { articleId, items } = args;
+    return request<OkResponse>(`/api/admin/articles/${articleId}/products/reorder`, {
+      method: "PUT",
+      body: JSON.stringify({ items }),
+    });
   },
 
   // -- admin: inbox --

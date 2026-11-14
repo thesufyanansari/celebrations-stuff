@@ -5,7 +5,7 @@ import type { Request, Response } from "express";
 import type { Db } from "./db.js";
 import { articles, products, siteSettings } from "./schema.js";
 import { escapeHtml, log, parseArticleSections, plainText, slugToTitleFallback, withTag } from "./lib.js";
-import { getTrendingProducts, productCounts, toArticle, toProduct, toSettings } from "./serializers.js";
+import { getProductsForArticle, getTrendingProducts, productCounts, toArticle, toProduct, toSettings } from "./serializers.js";
 import {
   PRIMARY_TAXONOMY,
   findCategoryBySlugOrName,
@@ -175,7 +175,7 @@ function safeJsonLd(data: unknown): string {
   return JSON.stringify(data).replace(/</g, "\\u003c");
 }
 
-type ProductRow = typeof products.$inferSelect;
+type ProductRow = ReturnType<typeof toProduct>;
 
 function renderInlineProductHtml(
   prod: {
@@ -781,11 +781,7 @@ export async function renderSsrPage(
       return;
     }
 
-    const articleProducts = await db
-      .select()
-      .from(products)
-      .where(eq(products.articleId, article.id))
-      .orderBy(asc(products.sortOrder), asc(products.id));
+    const articleProducts = await getProductsForArticle(db, article.id);
 
     const canonical = `${siteUrl}/blog/${encodeURIComponent(article.slug)}/`;
     const catObj = findCategoryBySlugOrName(article.category);

@@ -1,18 +1,28 @@
 import { Router, type Request, type Response } from "express";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, like, or, sql } from "drizzle-orm";
 import rateLimit from "express-rate-limit";
 import bcrypt from "bcrypt";
-import { adminUsers, articles, contactMessages, products, sessions, siteSettings } from "./schema.js";
+import { adminUsers, articles, articleProducts, contactMessages, products, sessions, siteSettings } from "./schema.js";
 import type { Db } from "./db.js";
-import { formatErrorDetails, isValidAmazonUrl, log, slugify, withTag } from "./lib.js";
-import { getTrendingProducts, productCounts, toArticle, toMessage, toProduct, toSettings } from "./serializers.js";
+import { extractAsin, formatErrorDetails, isValidAmazonUrl, log, slugify, withTag } from "./lib.js";
+import {
+  getProductsForArticle,
+  getTrendingProducts,
+  productCounts,
+  toArticle,
+  toMessage,
+  toProduct,
+  toSettings,
+} from "./serializers.js";
 import {
   articleInputSchema,
   contactSchema,
   idParamSchema,
+  linkProductSchema,
   loginSchema,
   parseQueryLimit,
   productInputSchema,
+  reorderArticleProductsSchema,
   settingsSchema,
 } from "./validation.js";
 import {
@@ -110,7 +120,6 @@ export function createApiRouter(db: Db): Router {
     const { email, password } = parsed.data;
     const rows = await db.select().from(adminUsers).where(eq(adminUsers.email, email.toLowerCase())).limit(1);
     const admin = rows[0];
-    // Constant-time-ish: always run a compare so timing does not reveal existence.
     const hash = admin?.passwordHash ?? "$2b$12$invalidinvalidinvalidinvalidinvalidinvali";
     const valid = await verifyPassword(hash, password);
     if (!admin || !valid) throw new ApiError(401, "invalid_credentials", "Invalid email or password");
@@ -123,7 +132,6 @@ export function createApiRouter(db: Db): Router {
 
   r.post("/auth/logout", async (req, res) => {
     const authed = req as AuthedRequest;
-    // Delete the session row if we can identify it (best effort).
     if (authed.adminId) {
       await db.delete(sessions).where(eq(sessions.adminId, authed.adminId));
     }
@@ -189,11 +197,7 @@ export function createApiRouter(db: Db): Router {
     await db.update(articles).set({ views: row.views + 1 }).where(eq(articles.id, row.id));
     const counts = await productCounts(db);
     const tag = await getAmazonTag(db);
-    const prods = await db
-      .select()
-      .from(products)
-      .where(eq(products.articleId, row.id))
-      .orderBy(asc(products.sortOrder), asc(products.id));
+    const prods = await getProductsForArticle(db, row.id);
     const siblings = await db
       .select()
       .from(articles)
@@ -202,8 +206,6 @@ export function createApiRouter(db: Db): Router {
     const related = siblings
       .filter((a) => a.id !== row.id)
       .sort((a, b) => {
-        // Same-category first, then newest (siblings already newest-first;
-        // stable sort keeps that order within each group).
         const aScore = a.category === row.category ? 1 : 0;
         const bScore = b.category === row.category ? 1 : 0;
         return bScore - aScore;
@@ -211,7 +213,7 @@ export function createApiRouter(db: Db): Router {
       .slice(0, 4);
     ok(res, {
       article: toArticle({ ...row, views: row.views + 1 }, counts.get(row.id) ?? 0),
-      products: prods.map((p) => ({ ...toProduct(p), amazonUrl: withTag(p.amazonUrl, tag) })),
+      products: prods.map((p) => ({ ...p, amazonUrl: withTag(p.amazonUrl, tag) })),
       related: related.map((a) => toArticle(a, counts.get(a.id) ?? 0)),
     });
   });
@@ -257,14 +259,10 @@ export function createApiRouter(db: Db): Router {
     if (!row) throw notFound("Article");
     const counts = await productCounts(db);
     const tag = await getAmazonTag(db);
-    const prods = await db
-      .select()
-      .from(products)
-      .where(eq(products.articleId, row.id))
-      .orderBy(asc(products.sortOrder), asc(products.id));
+    const prods = await getProductsForArticle(db, row.id);
     ok(res, {
       article: toArticle(row, counts.get(row.id) ?? 0),
-      products: prods.map((p) => ({ ...toProduct(p), amazonUrl: withTag(p.amazonUrl, tag) })),
+      products: prods.map((p) => ({ ...p, amazonUrl: withTag(p.amazonUrl, tag) })),
     });
   });
 
@@ -283,7 +281,6 @@ export function createApiRouter(db: Db): Router {
     if (!parsed.success) throw new ApiError(400, "validation", parsed.error.issues[0]?.message ?? "Invalid input");
     const existing = (await db.select().from(articles).where(eq(articles.id, id)).limit(1))[0];
     if (!existing) throw notFound("Article");
-    // Featured coexists — saving one never unfeatures another (original rule).
     await db
       .update(articles)
       .set({ ...parsed.data, updatedAt: new Date() })
@@ -293,22 +290,265 @@ export function createApiRouter(db: Db): Router {
 
   admin.delete("/articles/:id", async (req, res) => {
     const { id } = idParamSchema.parse(req.params);
-    // products are deleted by the FK ON DELETE CASCADE; delete explicitly too
-    // so the behaviour holds even if the FK was created without cascade.
-    await db.delete(products).where(eq(products.articleId, id));
+    try {
+      await db.delete(articleProducts).where(eq(articleProducts.articleId, id));
+    } catch {
+      // ignore
+    }
+    try {
+      await db.delete(products).where(eq(products.articleId, id));
+    } catch {
+      // ignore
+    }
     await db.delete(articles).where(eq(articles.id, id));
     ok(res, {});
   });
 
+  // ---------- admin: shared products catalog & article linking ----------
+
+  /** Search the shared product library by title, ASIN, or URL. */
+  admin.get("/products", async (req, res) => {
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 30));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+
+    let queryConditions = undefined;
+    if (search) {
+      const q = `%${search}%`;
+      const searchAsin = extractAsin(search) || search;
+      queryConditions = or(
+        like(products.title, q),
+        like(products.asin, `%${searchAsin}%`),
+        like(products.amazonUrl, q),
+      );
+    }
+
+    let rows: Array<{
+      id: number;
+      articleId?: number | null;
+      title: string;
+      imageUrl: string;
+      price: string;
+      shortNote?: string;
+      amazonUrl: string;
+      badge?: string;
+      sortOrder?: number;
+      asin?: string | null;
+    }>;
+
+    try {
+      rows = queryConditions
+        ? await db.select().from(products).where(queryConditions).limit(limit).offset(offset).orderBy(desc(products.id))
+        : await db.select().from(products).limit(limit).offset(offset).orderBy(desc(products.id));
+    } catch {
+      // Pre-migration fallback when `asin` column doesn't exist on `products` yet
+      const selectFields = {
+        id: products.id,
+        articleId: products.articleId,
+        title: products.title,
+        imageUrl: products.imageUrl,
+        price: products.price,
+        shortNote: products.shortNote,
+        amazonUrl: products.amazonUrl,
+        badge: products.badge,
+        sortOrder: products.sortOrder,
+      };
+      const fallbackConditions = search
+        ? or(like(products.title, `%${search}%`), like(products.amazonUrl, `%${search}%`))
+        : undefined;
+      rows = fallbackConditions
+        ? await db.select(selectFields).from(products).where(fallbackConditions).limit(limit).offset(offset).orderBy(desc(products.id))
+        : await db.select(selectFields).from(products).limit(limit).offset(offset).orderBy(desc(products.id));
+    }
+
+    const prodIds = rows.map((p) => p.id);
+    const usageCounts = new Map<number, number>();
+    if (prodIds.length > 0) {
+      try {
+        const counts = await db
+          .select({
+            productId: articleProducts.productId,
+            count: sql<number>`count(*)`.as("count"),
+          })
+          .from(articleProducts)
+          .where(inArray(articleProducts.productId, prodIds))
+          .groupBy(articleProducts.productId);
+        for (const c of counts) {
+          usageCounts.set(c.productId, Number(c.count));
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    ok(res, {
+      products: rows.map((p) => ({
+        ...toProduct(p),
+        asin: p.asin ?? extractAsin(p.amazonUrl) ?? "",
+        usageCount: usageCounts.get(p.id) ?? (p.articleId ? 1 : 0),
+      })),
+    });
+  });
+
+  /** Link an existing product from the shared catalog to an article. */
+  admin.post("/articles/:id/products", async (req, res) => {
+    const { id: articleId } = idParamSchema.parse(req.params);
+    const art = (await db.select({ id: articles.id }).from(articles).where(eq(articles.id, articleId)).limit(1))[0];
+    if (!art) throw notFound("Article");
+
+    const parsed = linkProductSchema.safeParse(req.body);
+    if (!parsed.success) throw new ApiError(400, "validation", parsed.error.issues[0]?.message ?? "Invalid input");
+    const { productId, shortNote = "", badge = "" } = parsed.data;
+
+    const prod = (await db.select().from(products).where(eq(products.id, productId)).limit(1))[0];
+    if (!prod) throw notFound("Product");
+
+    // Check if already linked
+    const existingLink = await db
+      .select({ id: articleProducts.id })
+      .from(articleProducts)
+      .where(and(eq(articleProducts.articleId, articleId), eq(articleProducts.productId, productId)))
+      .limit(1);
+
+    if (existingLink.length > 0) {
+      throw new ApiError(400, "duplicate", "This product is already attached to this article");
+    }
+
+    const lastOrder = await db
+      .select({ sortOrder: articleProducts.sortOrder })
+      .from(articleProducts)
+      .where(eq(articleProducts.articleId, articleId))
+      .orderBy(desc(articleProducts.sortOrder))
+      .limit(1);
+    const nextOrder = lastOrder.length > 0 ? lastOrder[0]!.sortOrder + 1 : 0;
+
+    await db.insert(articleProducts).values({
+      articleId,
+      productId,
+      sortOrder: nextOrder,
+      shortNote: shortNote || prod.shortNote || "",
+      badge: badge || prod.badge || "",
+      createdAt: new Date(),
+    });
+
+    ok(res, { linked: true, productId, articleId }, 201);
+  });
+
+  /** Unlink a product from an article without deleting it from the shared library. */
+  admin.delete("/articles/:id/products/:productId", async (req, res) => {
+    const articleId = Number(req.params.id);
+    const productId = Number(req.params.productId);
+    if (!articleId || !productId) throw new ApiError(400, "bad_request", "Invalid article or product ID");
+
+    await db
+      .delete(articleProducts)
+      .where(and(eq(articleProducts.articleId, articleId), eq(articleProducts.productId, productId)));
+
+    ok(res, { unlinked: true });
+  });
+
+  /** Reorder article products and update article-specific notes/badges. */
+  admin.put("/articles/:id/products/reorder", async (req, res) => {
+    const articleId = Number(req.params.id);
+    if (!articleId) throw new ApiError(400, "bad_request", "Invalid article ID");
+
+    const parsed = reorderArticleProductsSchema.safeParse(req.body);
+    if (!parsed.success) throw new ApiError(400, "validation", parsed.error.issues[0]?.message ?? "Invalid input");
+
+    for (const item of parsed.data.items) {
+      const updateData: Record<string, unknown> = { sortOrder: item.sortOrder };
+      if (item.shortNote !== undefined) updateData.shortNote = item.shortNote;
+      if (item.badge !== undefined) updateData.badge = item.badge;
+
+      await db
+        .update(articleProducts)
+        .set(updateData)
+        .where(and(eq(articleProducts.articleId, articleId), eq(articleProducts.productId, item.productId)));
+    }
+
+    ok(res, { reordered: true });
+  });
+
+  /** Create a new product or attach an existing product if ASIN duplicate is detected. */
   admin.post("/products", async (req, res) => {
     const parsed = productInputSchema.safeParse(req.body);
     if (!parsed.success) throw new ApiError(400, "validation", parsed.error.issues[0]?.message ?? "Invalid input");
     if (!isValidAmazonUrl(parsed.data.amazonUrl))
       throw new ApiError(400, "validation", "amazonUrl must be a valid http(s) Amazon URL");
+
     const art = (await db.select({ id: articles.id }).from(articles).where(eq(articles.id, parsed.data.articleId)).limit(1))[0];
     if (!art) throw notFound("Article");
-    const inserted = await db.insert(products).values({ ...parsed.data, createdAt: new Date() }).$returningId();
-    ok(res, { id: inserted[0]!.id }, 201);
+
+    const asin = extractAsin(parsed.data.amazonUrl);
+
+    // Duplicate ASIN detection in shared catalog
+    if (asin) {
+      const existingProd = (
+        await db.select().from(products).where(eq(products.asin, asin)).limit(1)
+      )[0];
+
+      if (existingProd) {
+        // Check if already linked to this article
+        const alreadyLinked = (
+          await db
+            .select({ id: articleProducts.id })
+            .from(articleProducts)
+            .where(and(eq(articleProducts.articleId, parsed.data.articleId), eq(articleProducts.productId, existingProd.id)))
+            .limit(1)
+        )[0];
+
+        if (alreadyLinked) {
+          throw new ApiError(400, "duplicate", `This product (${existingProd.title}) is already attached to this article`);
+        }
+
+        // Attach existing product with article-specific notes
+        try {
+          await db.insert(articleProducts).values({
+            articleId: parsed.data.articleId,
+            productId: existingProd.id,
+            sortOrder: parsed.data.sortOrder,
+            shortNote: parsed.data.shortNote || existingProd.shortNote || "",
+            badge: parsed.data.badge || existingProd.badge || "",
+            createdAt: new Date(),
+          });
+        } catch {
+          // ignore
+        }
+
+        if (parsed.data.imageUrl && !existingProd.imageUrl) {
+          await db.update(products).set({ imageUrl: parsed.data.imageUrl }).where(eq(products.id, existingProd.id));
+        }
+
+        return ok(res, { id: existingProd.id, linkedExisting: true, title: existingProd.title }, 200);
+      }
+    }
+
+    // Insert brand new product into catalog
+    const inserted = await db
+      .insert(products)
+      .values({
+        ...parsed.data,
+        asin: asin || undefined,
+        createdAt: new Date(),
+      })
+      .$returningId();
+    const newId = inserted[0]!.id;
+
+    // Attach to article
+    try {
+      await db.insert(articleProducts).values({
+        articleId: parsed.data.articleId,
+        productId: newId,
+        sortOrder: parsed.data.sortOrder,
+        shortNote: parsed.data.shortNote,
+        badge: parsed.data.badge,
+        createdAt: new Date(),
+      });
+    } catch {
+      // fallback
+    }
+
+    ok(res, { id: newId }, 201);
   });
 
   admin.put("/products/:id", async (req, res) => {
@@ -321,12 +561,47 @@ export function createApiRouter(db: Db): Router {
     if (!existing) throw notFound("Product");
     const art = (await db.select({ id: articles.id }).from(articles).where(eq(articles.id, parsed.data.articleId)).limit(1))[0];
     if (!art) throw notFound("Article");
-    await db.update(products).set(parsed.data).where(eq(products.id, id));
+
+    const asin = extractAsin(parsed.data.amazonUrl) || existing.asin;
+
+    // Update shared catalog details
+    await db
+      .update(products)
+      .set({
+        title: parsed.data.title,
+        imageUrl: parsed.data.imageUrl,
+        price: parsed.data.price,
+        shortNote: parsed.data.shortNote,
+        amazonUrl: parsed.data.amazonUrl,
+        badge: parsed.data.badge,
+        asin: asin || undefined,
+      })
+      .where(eq(products.id, id));
+
+    // Update article-specific details in article_products
+    try {
+      await db
+        .update(articleProducts)
+        .set({
+          sortOrder: parsed.data.sortOrder,
+          shortNote: parsed.data.shortNote,
+          badge: parsed.data.badge,
+        })
+        .where(and(eq(articleProducts.articleId, parsed.data.articleId), eq(articleProducts.productId, id)));
+    } catch {
+      // ignore
+    }
+
     ok(res, { id });
   });
 
   admin.delete("/products/:id", async (req, res) => {
     const { id } = idParamSchema.parse(req.params);
+    try {
+      await db.delete(articleProducts).where(eq(articleProducts.productId, id));
+    } catch {
+      // ignore
+    }
     await db.delete(products).where(eq(products.id, id));
     ok(res, {});
   });

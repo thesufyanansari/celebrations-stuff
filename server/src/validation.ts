@@ -49,6 +49,23 @@ export const loginSchema = z.object({
 
 export const idParamSchema = z.object({ id: z.coerce.number().int().positive() });
 
+export const linkProductSchema = z.object({
+  productId: z.number().int().positive(),
+  shortNote: z.string().max(280).default(""),
+  badge: z.string().max(40).default(""),
+});
+
+export const reorderArticleProductsSchema = z.object({
+  items: z.array(
+    z.object({
+      productId: z.number().int().positive(),
+      sortOrder: z.number().int().min(0).max(999),
+      shortNote: z.string().max(280).optional(),
+      badge: z.string().max(40).optional(),
+    }),
+  ),
+});
+
 export function parseQueryLimit(raw: unknown, def = 50): number {
   const n = typeof raw === "string" ? Number.parseInt(raw, 10) : NaN;
   if (Number.isNaN(n)) return def;

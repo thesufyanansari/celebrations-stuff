@@ -1,5 +1,5 @@
-import { asc, desc, eq } from "drizzle-orm";
-import { articles, contactMessages, products, siteSettings } from "./schema.js";
+import { asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { articles, articleProducts, contactMessages, products, siteSettings } from "./schema.js";
 import { extractAsin, withTag } from "./lib.js";
 
 type ArticleRow = typeof articles.$inferSelect;
@@ -31,17 +31,29 @@ export function toArticle(row: ArticleRow, productCount: number) {
   };
 }
 
-export function toProduct(row: ProductRow) {
+export function toProduct(row: {
+  id: number;
+  articleId?: number | null;
+  title: string;
+  imageUrl: string;
+  price: string;
+  shortNote?: string;
+  amazonUrl: string;
+  badge?: string;
+  sortOrder?: number;
+  asin?: string | null;
+}) {
   return {
     id: row.id,
-    articleId: row.articleId,
+    articleId: row.articleId ?? 0,
     title: row.title,
     imageUrl: row.imageUrl,
     price: row.price,
-    shortNote: row.shortNote,
+    shortNote: row.shortNote ?? "",
     amazonUrl: row.amazonUrl,
-    badge: row.badge,
-    sortOrder: row.sortOrder,
+    badge: row.badge ?? "",
+    sortOrder: row.sortOrder ?? 0,
+    asin: row.asin ?? undefined,
   };
 }
 
@@ -69,11 +81,84 @@ export function toMessage(row: MessageRow) {
   };
 }
 
-/** One pass over all products -> articleId => count (as in actions.ts). */
+/** Retrieve all products attached to a specific article, with dual-table backward compatibility. */
+export async function getProductsForArticle(
+  db: import("./db.js").Db,
+  articleId: number,
+): Promise<Array<ReturnType<typeof toProduct>>> {
+  try {
+    const apRows = await db
+      .select({
+        id: products.id,
+        articleId: articleProducts.articleId,
+        title: products.title,
+        imageUrl: products.imageUrl,
+        price: products.price,
+        shortNote: articleProducts.shortNote,
+        amazonUrl: products.amazonUrl,
+        badge: articleProducts.badge,
+        sortOrder: articleProducts.sortOrder,
+        asin: products.asin,
+      })
+      .from(articleProducts)
+      .innerJoin(products, eq(articleProducts.productId, products.id))
+      .where(eq(articleProducts.articleId, articleId))
+      .orderBy(asc(articleProducts.sortOrder), asc(articleProducts.id));
+
+    if (apRows.length > 0) {
+      return apRows.map(toProduct);
+    }
+  } catch {
+    // If article_products table doesn't exist yet or query fails, fall back to legacy table
+  }
+
+  const legacyRows = await db
+    .select({
+      id: products.id,
+      articleId: products.articleId,
+      title: products.title,
+      imageUrl: products.imageUrl,
+      price: products.price,
+      shortNote: products.shortNote,
+      amazonUrl: products.amazonUrl,
+      badge: products.badge,
+      sortOrder: products.sortOrder,
+    })
+    .from(products)
+    .where(eq(products.articleId, articleId))
+    .orderBy(asc(products.sortOrder), asc(products.id));
+
+  return legacyRows.map((r) => toProduct({ ...r, asin: extractAsin(r.amazonUrl) }));
+}
+
+/** One pass over all products -> articleId => count (dual-table compatible). */
 export async function productCounts(db: import("./db.js").Db): Promise<Map<number, number>> {
-  const prods = await db.select({ articleId: products.articleId }).from(products);
   const map = new Map<number, number>();
-  for (const p of prods) map.set(p.articleId, (map.get(p.articleId) ?? 0) + 1);
+  try {
+    const apCounts = await db
+      .select({
+        articleId: articleProducts.articleId,
+        count: sql<number>`count(*)`.as("count"),
+      })
+      .from(articleProducts)
+      .groupBy(articleProducts.articleId);
+
+    if (apCounts.length > 0) {
+      for (const row of apCounts) {
+        map.set(row.articleId, Number(row.count));
+      }
+      return map;
+    }
+  } catch {
+    // fall through to legacy table
+  }
+
+  const prods = await db.select({ articleId: products.articleId }).from(products);
+  for (const p of prods) {
+    if (p.articleId !== null && p.articleId !== undefined) {
+      map.set(p.articleId, (map.get(p.articleId) ?? 0) + 1);
+    }
+  }
   return map;
 }
 
@@ -92,26 +177,99 @@ export async function getTrendingProducts(
   if (pubArticles.length === 0) return [];
 
   const articleMap = new Map(pubArticles.map((a) => [a.id, a]));
-  const allProds = await db.select().from(products).orderBy(asc(products.sortOrder), asc(products.id));
+  const candidateProducts: Array<{
+    product: {
+      id: number;
+      title: string;
+      imageUrl: string;
+      price: string;
+      amazonUrl: string;
+      asin?: string | null;
+      shortNote?: string;
+      badge?: string;
+      sortOrder?: number;
+    };
+    article: ArticleRow;
+    shortNote: string;
+    badge: string;
+    sortOrder: number;
+  }> = [];
 
-  // Group products by article
-  const prodsByArticle = new Map<number, ProductRow[]>();
-  for (const p of allProds) {
-    if (!articleMap.has(p.articleId)) continue;
-    let list = prodsByArticle.get(p.articleId);
-    if (!list) {
-      list = [];
-      prodsByArticle.set(p.articleId, list);
+  try {
+    const pubArticleIds = pubArticles.map((a) => a.id);
+    const apRows = await db
+      .select({
+        product: products,
+        articleProduct: articleProducts,
+      })
+      .from(articleProducts)
+      .innerJoin(products, eq(articleProducts.productId, products.id))
+      .where(inArray(articleProducts.articleId, pubArticleIds))
+      .orderBy(asc(articleProducts.sortOrder), asc(articleProducts.id));
+
+    if (apRows.length > 0) {
+      const prodsByArticle = new Map<number, typeof apRows>();
+      for (const r of apRows) {
+        let list = prodsByArticle.get(r.articleProduct.articleId);
+        if (!list) {
+          list = [];
+          prodsByArticle.set(r.articleProduct.articleId, list);
+        }
+        list.push(r);
+      }
+      for (const art of pubArticles) {
+        const artProds = prodsByArticle.get(art.id) || [];
+        for (const item of artProds) {
+          candidateProducts.push({
+            product: item.product,
+            article: art,
+            shortNote: item.articleProduct.shortNote,
+            badge: item.articleProduct.badge,
+            sortOrder: item.articleProduct.sortOrder,
+          });
+        }
+      }
     }
-    list.push(p);
+  } catch {
+    // fall through to legacy
   }
 
-  // Interleave candidate products in order of newest article first, taking their top products in sortOrder
-  const candidateProducts: Array<{ product: ProductRow; article: ArticleRow }> = [];
-  for (const art of pubArticles) {
-    const artProds = prodsByArticle.get(art.id) || [];
-    for (const p of artProds) {
-      candidateProducts.push({ product: p, article: art });
+  if (candidateProducts.length === 0) {
+    const allProds = await db
+      .select({
+        id: products.id,
+        articleId: products.articleId,
+        title: products.title,
+        imageUrl: products.imageUrl,
+        price: products.price,
+        shortNote: products.shortNote,
+        amazonUrl: products.amazonUrl,
+        badge: products.badge,
+        sortOrder: products.sortOrder,
+      })
+      .from(products)
+      .orderBy(asc(products.sortOrder), asc(products.id));
+    const prodsByArticle = new Map<number, typeof allProds>();
+    for (const p of allProds) {
+      if (p.articleId === null || !articleMap.has(p.articleId)) continue;
+      let list = prodsByArticle.get(p.articleId);
+      if (!list) {
+        list = [];
+        prodsByArticle.set(p.articleId, list);
+      }
+      list.push(p);
+    }
+    for (const art of pubArticles) {
+      const artProds = prodsByArticle.get(art.id) || [];
+      for (const p of artProds) {
+        candidateProducts.push({
+          product: p,
+          article: art,
+          shortNote: p.shortNote,
+          badge: p.badge,
+          sortOrder: p.sortOrder,
+        });
+      }
     }
   }
 
@@ -127,7 +285,7 @@ export async function getTrendingProducts(
   > = [];
 
   for (const item of candidateProducts) {
-    const asin = extractAsin(item.product.amazonUrl);
+    const asin = item.product.asin || extractAsin(item.product.amazonUrl);
     const key = asin || item.product.title.toLowerCase().trim();
     if (asin && seenAsins.has(asin)) continue;
     if (seenKeys.has(key)) continue;
@@ -136,7 +294,13 @@ export async function getTrendingProducts(
     seenKeys.add(key);
 
     deduplicated.push({
-      ...toProduct(item.product),
+      ...toProduct({
+        ...item.product,
+        articleId: item.article.id,
+        shortNote: item.shortNote,
+        badge: item.badge,
+        sortOrder: item.sortOrder,
+      }),
       amazonUrl: withTag(item.product.amazonUrl, amazonTag),
       articleTitle: item.article.title,
       articleSlug: item.article.slug,
@@ -149,11 +313,6 @@ export async function getTrendingProducts(
   if (deduplicated.length === 0) return [];
 
   // Deterministic 24-hour rotation with immediate new article priority:
-  // 1. Calculate elapsed calendar days (UTC) between latest published article and reference date.
-  // 2. When a new article is published on a given day, elapsedDays is 0, so its top products appear immediately on slide 1.
-  // 3. Throughout each 24-hour day (UTC), refEpochDay is constant, so refreshing the page never reshuffles products.
-  // 4. Each subsequent 24-hour day shifts the starting product group by exactly 3 cards.
-  // 5. Circular rotation guarantees all products remain accessible through carousel navigation.
   const latestArticle = pubArticles[0]!;
   const msPerDay = 86_400_000;
   const articleEpochDay = Math.floor(new Date(latestArticle.createdAt).getTime() / msPerDay);

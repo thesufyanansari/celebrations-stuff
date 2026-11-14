@@ -10,3 +10,6 @@ app.db-wal
 app.db-shm
 
 .env.local
+backups/
+.backups/
+scratch/
