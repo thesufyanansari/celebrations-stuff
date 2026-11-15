@@ -7,6 +7,21 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Auto-load environment files if present on the server filesystem
+if (typeof process.loadEnvFile === "function") {
+  for (const envFile of [".env", ".env.local", ".env.production"]) {
+    const envPath = path.join(__dirname, envFile);
+    if (fs.existsSync(envPath)) {
+      try {
+        process.loadEnvFile(envPath);
+      } catch {
+        // Ignore parse errors on optional env files
+      }
+    }
+  }
+}
+
 const compiledEntry = path.join(__dirname, "dist", "server", "src", "server.js");
 
 async function boot() {

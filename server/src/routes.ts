@@ -26,6 +26,7 @@ import {
   settingsSchema,
 } from "./validation.js";
 import {
+  SESSION_COOKIE,
   clearAuthCookies,
   createSession,
   loadSession,
@@ -35,6 +36,7 @@ import {
   setCsrfCookie,
   setSessionCookie,
   verifyPassword,
+  verifySigned,
   type AuthedRequest,
 } from "./auth.js";
 
@@ -74,9 +76,10 @@ export function createApiRouter(db: Db): Router {
   const r = Router();
 
   // Resolve the session on every /api request (no-op when no cookie).
-  r.use(async (req, _res, next) => {
+  // Passes `res` so rolling session renewal can refresh the cookie and DB expiration.
+  r.use(async (req, res, next) => {
     try {
-      await loadSession(req as AuthedRequest, db);
+      await loadSession(req as AuthedRequest, res, db);
     } catch (e) {
       log("warn", "session load failed", formatErrorDetails(e));
     }
@@ -84,12 +87,27 @@ export function createApiRouter(db: Db): Router {
   });
 
   const loginLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    limit: 5,
+    windowMs: 15 * 60 * 1000, // 15-minute window
+    limit: 5, // 5 failed attempts allowed before lockout
     standardHeaders: "draft-7",
-    legacyHeaders: false,
-    handler: (_req, res) => {
-      res.status(429).json({ error: { code: "rate_limited", message: "Too many login attempts, try again later" } });
+    legacyHeaders: true, // Sends standard Retry-After header
+    skipSuccessfulRequests: true, // Successful logins never count against failed-attempt limit
+    validate: { trustProxy: false },
+    handler: (req, res, _next, options) => {
+      const resetTime = (req as unknown as { rateLimit?: { resetTime?: Date } }).rateLimit?.resetTime;
+      const retrySeconds = resetTime
+        ? Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
+        : Math.ceil(options.windowMs / 1000);
+      const retryMinutes = Math.ceil(retrySeconds / 60);
+
+      res.setHeader("Retry-After", String(retrySeconds));
+      res.status(429).json({
+        error: {
+          code: "rate_limited",
+          message: `Too many login attempts. Please wait ${retryMinutes} minute${retryMinutes === 1 ? "" : "s"} before trying again.`,
+          retryAfter: retrySeconds,
+        },
+      });
     },
   });
   const contactLimiter = rateLimit({
@@ -97,6 +115,7 @@ export function createApiRouter(db: Db): Router {
     limit: 10,
     standardHeaders: "draft-7",
     legacyHeaders: false,
+    validate: { trustProxy: false },
     handler: (_req, res) => {
       res.status(429).json({ error: { code: "rate_limited", message: "Too many messages, try again later" } });
     },
@@ -123,16 +142,30 @@ export function createApiRouter(db: Db): Router {
     const hash = admin?.passwordHash ?? "$2b$12$invalidinvalidinvalidinvalidinvalidinvali";
     const valid = await verifyPassword(hash, password);
     if (!admin || !valid) throw new ApiError(401, "invalid_credentials", "Invalid email or password");
+
+    // Successful login: immediately reset any failed-attempt tracking for this client IP
+    try {
+      if (req.ip) loginLimiter.resetKey(req.ip);
+    } catch {
+      // Non-fatal
+    }
+
     const { id, csrfToken } = await createSession(db, admin.id);
-    setSessionCookie(res, id);
-    setCsrfCookie(res, csrfToken);
+    setSessionCookie(res, id, req);
+    setCsrfCookie(res, csrfToken, req);
     log("info", "admin login", { adminId: admin.id });
     ok(res, { authenticated: true, user: { id: admin.id, email: admin.email }, admin: { id: admin.id, email: admin.email }, csrfToken });
   });
 
   r.post("/auth/logout", async (req, res) => {
     const authed = req as AuthedRequest;
-    if (authed.adminId) {
+    const signed = req.cookies?.[SESSION_COOKIE] as string | undefined;
+    if (signed) {
+      const sessionId = verifySigned(signed);
+      if (sessionId) {
+        await db.delete(sessions).where(eq(sessions.id, sessionId));
+      }
+    } else if (authed.adminId) {
       await db.delete(sessions).where(eq(sessions.adminId, authed.adminId));
     }
     clearAuthCookies(res);
@@ -143,7 +176,7 @@ export function createApiRouter(db: Db): Router {
     const authed = req as AuthedRequest;
     if (!authed.adminId) throw new ApiError(401, "unauthorized", "Login required");
     const csrfToken = newCsrfToken();
-    setCsrfCookie(res, csrfToken);
+    setCsrfCookie(res, csrfToken, req);
     ok(res, { authenticated: true, user: { id: authed.adminId, email: authed.adminEmail }, admin: { id: authed.adminId, email: authed.adminEmail }, csrfToken });
   });
 

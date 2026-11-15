@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { asc, desc, eq } from "drizzle-orm";
 import { getDb, closeDb, verifyDbConnection } from "./db.js";
 import { createApiRouter, ApiError } from "./routes.js";
+import { getSessionSecret } from "./auth.js";
 import { articles } from "./schema.js";
 import { escapeHtml, formatErrorDetails, log } from "./lib.js";
 import { renderSsrPage } from "./ssr.js";
@@ -23,7 +24,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp(): Express {
   const app = express();
-  app.set("trust proxy", 1); // Hostinger runs behind a proxy; needed for correct client IPs in rate limits.
+  // Trust internal reverse proxy hops (Hostinger Nginx & loopback) so client IP is accurately extracted
+  app.set("trust proxy", "loopback, linklocal, uniquelocal");
   app.disable("x-powered-by");
   app.use(helmet({ contentSecurityPolicy: false })); // CSP is the frontend's job (AdSense inline code); helmet still sets the other headers.
   app.use(express.json({ limit: "1mb" }));
@@ -37,6 +39,7 @@ export function createApp(): Express {
       limit: 300,
       standardHeaders: "draft-7",
       legacyHeaders: false,
+      validate: { trustProxy: false },
       handler: (_req, res) => {
         res.status(429).json({ error: { code: "rate_limited", message: "Too many requests, try again later" } });
       },
@@ -153,8 +156,8 @@ export function createApp(): Express {
       "/terms/": "/terms-and-conditions/",
       "/terms-and-conditions": "/terms-and-conditions/",
       "/disclaimer": "/disclaimer/",
-      "/admin": "/admin/login",
-      "/admin/": "/admin/login",
+      "/admin": "/admin/dashboard",
+      "/admin/": "/admin/dashboard",
       "/admin/login/": "/admin/login",
       "/admin/dashboard/": "/admin/dashboard",
     };
@@ -281,13 +284,27 @@ async function runStartupDbCheck(): Promise<void> {
 }
 
 export async function startServer(): Promise<void> {
-  if (!process.env.SESSION_SECRET && process.env.NODE_ENV === "production") {
-    throw new Error("SESSION_SECRET is required in production");
+  // Auto-load environment files if present (.env, .env.local, .env.production)
+  const loadEnv = (process as unknown as { loadEnvFile?: (path: string) => void }).loadEnvFile;
+  if (typeof loadEnv === "function") {
+    for (const envFile of [".env", ".env.local", ".env.production"]) {
+      const envPath = path.resolve(process.cwd(), envFile);
+      if (fs.existsSync(envPath)) {
+        try {
+          loadEnv(envPath);
+        } catch {
+          // Ignore parse errors on optional env files
+        }
+      }
+    }
   }
-  if (!process.env.SESSION_SECRET) {
-    log("warn", "SESSION_SECRET not set — using an ephemeral dev secret; sessions will not survive restarts");
-    process.env.SESSION_SECRET = `dev-only-${Date.now()}`;
+
+  // Ensure stable session secret is initialized across restarts and deployments
+  const stableSecret = getSessionSecret();
+  if (!stableSecret || stableSecret.length < 32) {
+    throw new Error("Failed to initialize a secure, persistent session secret");
   }
+
   const parsedPort = Number(process.env.PORT);
   const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
   const app = createApp();

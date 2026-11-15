@@ -1215,28 +1215,64 @@ function AdminDashboard({
   );
 }
 
-function AdminLogin({ onLoggedIn }: { onLoggedIn: () => void }) {
+function AdminLogin({ onLoggedIn }: { onLoggedIn: (user?: { email: string }) => void }) {
+  const queryClient = useQueryClient();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [retryAfterSeconds, setRetryAfterSeconds] = useState<number | null>(null);
   const setupQuery = useQuery({ queryKey: ["setup-needed"], queryFn: () => api.setupNeeded(), retry: false });
+
+  // Cooldown countdown timer when rate limited
+  useEffect(() => {
+    if (retryAfterSeconds === null || retryAfterSeconds <= 0) return;
+    const timer = setInterval(() => {
+      setRetryAfterSeconds((prev) => {
+        if (prev === null || prev <= 1) {
+          clearInterval(timer);
+          setError("");
+          return null;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [retryAfterSeconds]);
 
   const login = useMutation({
     mutationFn: () => api.login({ email: email.trim(), password }),
-    onSuccess: () => {
+    onSuccess: (data) => {
       setError("");
-      onLoggedIn();
+      setRetryAfterSeconds(null);
+      const user = data.user ?? { email: email.trim() };
+      // Synchronously populate React Query cache before route transition to prevent race conditions
+      queryClient.setQueryData(["auth-me"], { authenticated: true, user, admin: user });
+      onLoggedIn(user);
     },
     onError: (err) => {
       if (err instanceof ApiError && err.status === 429) {
-        setError("Too many login attempts. Please wait a few minutes and try again.");
+        const body = err.body as { error?: { retryAfter?: number; message?: string } } | undefined;
+        const seconds = typeof body?.error?.retryAfter === "number" ? body.error.retryAfter : 60;
+        setRetryAfterSeconds(seconds);
+        const mins = Math.ceil(seconds / 60);
+        setError(
+          body?.error?.message ??
+            `Too many login attempts. Please wait ${mins} minute${mins === 1 ? "" : "s"} before trying again.`,
+        );
       } else if (err instanceof ApiError && err.status === 401) {
         setError("Incorrect email or password.");
       } else {
-        setError("Could not sign in. Please try again.");
+        setError("Could not sign in. Please check your connection and try again.");
       }
     },
   });
+
+  const isCoolingDown = retryAfterSeconds !== null && retryAfterSeconds > 0;
+  const formatCountdown = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${s < 10 ? "0" : ""}${s}`;
+  };
 
   return (
     <main id="main-content" className="mx-auto max-w-md px-4 pb-16 pt-12">
@@ -1254,7 +1290,9 @@ function AdminLogin({ onLoggedIn }: { onLoggedIn: () => void }) {
         className="mt-6 flex flex-col gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-sm"
         onSubmit={(e) => {
           e.preventDefault();
-          if (email.trim() && password) login.mutate();
+          if (email.trim() && password && !login.isPending && !isCoolingDown) {
+            login.mutate();
+          }
         }}
       >
         <div>
@@ -1270,6 +1308,7 @@ function AdminLogin({ onLoggedIn }: { onLoggedIn: () => void }) {
             onChange={(e) => setEmail(e.target.value)}
             placeholder="admin@example.com"
             required
+            disabled={isCoolingDown}
           />
         </div>
         <div>
@@ -1284,19 +1323,25 @@ function AdminLogin({ onLoggedIn }: { onLoggedIn: () => void }) {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             required
+            disabled={isCoolingDown}
           />
         </div>
         {error && (
-          <p role="alert" className="rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-medium text-[var(--danger)]">
-            {error}
-          </p>
+          <div role="alert" className="rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-medium text-[var(--danger)]">
+            <p>{error}</p>
+            {isCoolingDown && (
+              <p className="mt-1 text-xs font-mono font-semibold">
+                Cooldown remaining: {formatCountdown(retryAfterSeconds)}
+              </p>
+            )}
+          </div>
         )}
         <button
           type="submit"
-          disabled={!email.trim() || !password || login.isPending}
+          disabled={!email.trim() || !password || login.isPending || isCoolingDown}
           className="rounded-full bg-[var(--accent)] px-6 py-3 text-sm font-bold text-white hover:bg-[var(--accent-dark)] disabled:opacity-50"
         >
-          {login.isPending ? "Signing in…" : "Sign in"}
+          {login.isPending ? "Signing in…" : isCoolingDown ? `Locked (${formatCountdown(retryAfterSeconds)})` : "Sign in"}
         </button>
       </form>
     </main>
@@ -1313,7 +1358,17 @@ export default function AdminPanel({
   onNavigate: (href: string, replace?: boolean) => void;
 }) {
   const queryClient = useQueryClient();
-  const meQuery = useQuery({ queryKey: ["auth-me"], queryFn: () => api.me(), retry: false });
+  const meQuery = useQuery({
+    queryKey: ["auth-me"],
+    queryFn: () => api.me(),
+    retry: (failureCount, error) => {
+      // Never retry 401 (unauthorized)
+      if (error instanceof ApiError && error.status === 401) return false;
+      // Retry once on network hiccups
+      return failureCount < 1;
+    },
+    staleTime: 5 * 60 * 1000, // 5 minutes
+  });
 
   const logout = useMutation({
     mutationFn: () => api.logout(),
@@ -1325,20 +1380,43 @@ export default function AdminPanel({
   });
 
   const authenticated = Boolean(meQuery.data?.authenticated);
+  const isExplicitlyUnauthorized = meQuery.isError && meQuery.error instanceof ApiError && meQuery.error.status === 401;
 
   useEffect(() => {
-    if (meQuery.isPending) return;
-    if (mode === "dashboard" && !authenticated) {
+    // Only redirect once session check is settled
+    if (meQuery.isPending || meQuery.isFetching) return;
+
+    if (mode === "dashboard" && isExplicitlyUnauthorized) {
       onNavigate("/admin/login", true);
     } else if (mode === "login" && authenticated) {
       onNavigate("/admin/dashboard", true);
     }
-  }, [meQuery.isPending, authenticated, mode, onNavigate]);
+  }, [meQuery.isPending, meQuery.isFetching, isExplicitlyUnauthorized, authenticated, mode, onNavigate]);
 
   if (meQuery.isPending) {
     return (
-      <main id="main-content" className="mx-auto max-w-6xl px-4 py-20 text-center text-[var(--text-muted)]">
-        Checking admin session…
+      <main id="main-content" className="flex min-h-[50vh] flex-col items-center justify-center px-4 py-20 text-center">
+        <div className="h-8 w-8 animate-spin rounded-full border-2 border-[var(--accent)] border-t-transparent" />
+        <p className="mt-4 text-sm font-medium text-[var(--text-muted)]">Verifying admin session…</p>
+      </main>
+    );
+  }
+
+  // Network connection error during session check on dashboard
+  if (mode === "dashboard" && meQuery.isError && !isExplicitlyUnauthorized) {
+    return (
+      <main id="main-content" className="mx-auto max-w-md px-4 py-20 text-center">
+        <h2 className="font-display text-xl text-[var(--text)]">Connection Issue</h2>
+        <p className="mt-2 text-sm text-[var(--text-muted)]">
+          Could not verify your admin session due to a network error.
+        </p>
+        <button
+          type="button"
+          onClick={() => meQuery.refetch()}
+          className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2 text-xs font-bold text-white hover:bg-[var(--accent-dark)]"
+        >
+          Retry Connection
+        </button>
       </main>
     );
   }
@@ -1364,8 +1442,7 @@ export default function AdminPanel({
           </div>
         </header>
         <AdminLogin
-          onLoggedIn={async () => {
-            await queryClient.invalidateQueries({ queryKey: ["auth-me"] });
+          onLoggedIn={() => {
             onNavigate("/admin/dashboard", true);
           }}
         />
