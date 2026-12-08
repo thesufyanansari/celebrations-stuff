@@ -113,6 +113,12 @@ export function createApp(): Express {
         for (const row of rows) {
           const cat = row.category.trim();
           if (!cat) continue;
+          const legacyTarget = resolveLegacyCategoryRedirect(cat);
+          if (legacyTarget === "/blog/") continue;
+          if (legacyTarget && legacyTarget.startsWith("/category/")) {
+            addUrl(legacyTarget, new Date(row.updatedAt).toISOString().slice(0, 10));
+            continue;
+          }
           const found = findCategoryBySlugOrName(cat);
           const slug = found?.slug ?? slugifyCategory(cat);
           if (slug) {
@@ -190,10 +196,27 @@ export function createApp(): Express {
       "/admin/dashboard/": "/admin/dashboard",
     };
 
+    const buildWithoutPageOne = (targetPath: string, rawUrl: string): string => {
+      const qIdx = rawUrl.indexOf("?");
+      if (qIdx === -1) return targetPath;
+      const params = new URLSearchParams(rawUrl.slice(qIdx + 1));
+      if (params.get("page") === "1") {
+        params.delete("page");
+      }
+      const nextQs = params.toString();
+      return nextQs ? `${targetPath}?${nextQs}` : targetPath;
+    };
+
     app.use(async (req, res, next) => {
       if (req.method !== "GET" && req.method !== "HEAD") return next();
       if (req.path.startsWith("/api")) return next();
       const qs = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+
+      // Normalize ?page=1 on blog and category archives directly to clean canonical URL (single-hop 301).
+      if ((req.path === "/blog" || req.path === "/blog/") && req.query.page === "1") {
+        res.redirect(301, buildWithoutPageOne("/blog/", req.url));
+        return;
+      }
 
       const staticTarget = STATIC_REDIRECTS[req.path];
       if (staticTarget && staticTarget !== req.path) {
@@ -217,7 +240,7 @@ export function createApp(): Express {
         return;
       }
 
-      // Category normalization / legacy category redirects -> 301 /category/<slug>/
+      // Category normalization / legacy category redirects + ?page=1 normalization -> 301 /category/<slug>/
       const catPath = req.path.match(/^\/category\/([^/]+)(\/?)$/);
       if (catPath) {
         let rawParam = catPath[1]!;
@@ -238,8 +261,12 @@ export function createApp(): Express {
             // Defer DB failures to SSR/error handling.
           }
         }
-        if (targetPath && targetPath !== req.path) {
-          res.redirect(301, `${targetPath}${qs}`);
+        if (targetPath && (targetPath !== req.path || req.query.page === "1")) {
+          res.redirect(301, buildWithoutPageOne(targetPath, req.url));
+          return;
+        }
+        if (req.query.page === "1" && req.path.endsWith("/")) {
+          res.redirect(301, buildWithoutPageOne(req.path, req.url));
           return;
         }
       }

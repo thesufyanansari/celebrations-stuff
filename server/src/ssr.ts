@@ -585,9 +585,27 @@ function ssrShellLayout(siteName: string, disclosure: string, mainHtml: string):
 </div>`;
 }
 
-function parsePageParam(raw: unknown): number {
-  const n = typeof raw === "string" ? Number.parseInt(raw, 10) : NaN;
-  return Number.isFinite(n) && n >= 1 ? n : 1;
+function parseStrictPageParam(raw: unknown): number | null {
+  if (raw === undefined) return 1;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
+
+function ssrPageNumbers(current: number, total: number): (number | "ellipsis")[] {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const pages = new Set<number>([1, 2, total - 1, total, current - 1, current, current + 1]);
+  const sorted = [...pages].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
+  const out: (number | "ellipsis")[] = [];
+  let prev = 0;
+  for (const p of sorted) {
+    if (prev && p - prev > 1) out.push("ellipsis");
+    out.push(p);
+    prev = p;
+  }
+  return out;
 }
 
 function renderSsrPagination(basePath: string, page: number, totalPages: number, extraParams: Record<string, string> = {}): string {
@@ -602,14 +620,14 @@ function renderSsrPagination(basePath: string, page: number, totalPages: number,
   if (page > 1) {
     links.push(`<a href="${escapeHtml(buildHref(page - 1))}" rel="prev" class="rounded-full border border-[var(--border)] px-3.5 py-2 text-sm font-semibold">← Prev</a>`);
   }
-  const start = Math.max(1, page - 2);
-  const end = Math.min(totalPages, page + 2);
-  for (let p = start; p <= end; p++) {
-    links.push(
-      p === page
-        ? `<span aria-current="page" class="rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white">${p}</span>`
-        : `<a href="${escapeHtml(buildHref(p))}" class="rounded-full border border-[var(--border)] px-3.5 py-2 text-sm font-semibold">${p}</a>`,
-    );
+  for (const p of ssrPageNumbers(page, totalPages)) {
+    if (p === "ellipsis") {
+      links.push(`<span class="px-1 text-[var(--text-muted)]" aria-hidden="true">…</span>`);
+    } else if (p === page) {
+      links.push(`<span aria-current="page" class="rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white">${p}</span>`);
+    } else {
+      links.push(`<a href="${escapeHtml(buildHref(p))}" class="rounded-full border border-[var(--border)] px-3.5 py-2 text-sm font-semibold">${p}</a>`);
+    }
   }
   if (page < totalPages) {
     links.push(`<a href="${escapeHtml(buildHref(page + 1))}" rel="next" class="rounded-full border border-[var(--border)] px-3.5 py-2 text-sm font-semibold">Next →</a>`);
@@ -831,13 +849,21 @@ export async function renderSsrPage(
 
     // 2. Blog Archive: /blog/
     if (pathname === "/blog/") {
-      const pageNum = parsePageParam(req.query.page);
+      const pageNum = parseStrictPageParam(req.query.page);
+      if (pageNum === null) {
+        renderNotFound(res, shell, siteName, disclosure, siteUrl);
+        return;
+      }
       const categoryFilter = typeof req.query.category === "string" ? req.query.category.trim() : "";
       const archive = await fetchPagedPublicArticles(db, {
         page: pageNum,
         limit: BLOG_PAGE_SIZE,
         category: categoryFilter || undefined,
       });
+      if (pageNum > archive.totalPages) {
+        renderNotFound(res, shell, siteName, disclosure, siteUrl);
+        return;
+      }
       const canonical = archive.page > 1 ? `${siteUrl}/blog/?page=${archive.page}` : `${siteUrl}/blog/`;
       const descText =
         "Browse all editorial buying guides, gift roundups, kitchen essentials, and curated Amazon recommendations from Celebrations Stuff.";
@@ -1029,15 +1055,19 @@ export async function renderSsrPage(
     // 4. Category Archive: /category/:slug/
     const categoryMatch = pathname.match(/^\/category\/([^/]+)\/$/);
     if (categoryMatch) {
+      const pageNum = parseStrictPageParam(req.query.page);
+      if (pageNum === null) {
+        renderNotFound(res, shell, siteName, disclosure, siteUrl);
+        return;
+      }
       const rawSlug = decodeURIComponent(categoryMatch[1]!);
-      const pageNum = parsePageParam(req.query.page);
       const catResult = await fetchPagedPublicArticles(db, {
         categorySlug: rawSlug,
         page: pageNum,
         limit: CATEGORY_PAGE_SIZE,
       });
 
-      if (!catResult.catDef) {
+      if (!catResult.catDef || pageNum > catResult.totalPages) {
         renderNotFound(res, shell, siteName, disclosure, siteUrl);
         return;
       }

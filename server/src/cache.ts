@@ -83,15 +83,23 @@ export function normalizeSsrCacheKey(req: Request): string | null {
   if (pathname === "/") return "ssr:/";
 
   if (pathname === "/blog/") {
-    const rawPage = typeof req.query.page === "string" ? Number.parseInt(req.query.page, 10) : 1;
-    const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+    if (req.query.page !== undefined) {
+      if (typeof req.query.page !== "string" || !/^[1-9]\d*$/.test(req.query.page.trim()) || req.query.page === "1") {
+        return null;
+      }
+    }
+    const page = typeof req.query.page === "string" ? Number.parseInt(req.query.page.trim(), 10) : 1;
     const cat = typeof req.query.category === "string" ? req.query.category.trim().toLowerCase() : "";
     return `ssr:/blog/?p=${page}&c=${encodeURIComponent(cat)}`;
   }
 
   if (/^\/category\/[^/]+\/$/.test(pathname)) {
-    const rawPage = typeof req.query.page === "string" ? Number.parseInt(req.query.page, 10) : 1;
-    const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+    if (req.query.page !== undefined) {
+      if (typeof req.query.page !== "string" || !/^[1-9]\d*$/.test(req.query.page.trim()) || req.query.page === "1") {
+        return null;
+      }
+    }
+    const page = typeof req.query.page === "string" ? Number.parseInt(req.query.page.trim(), 10) : 1;
     return `ssr:${pathname}?p=${page}`;
   }
 

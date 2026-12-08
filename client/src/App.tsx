@@ -4,7 +4,6 @@ import { api, type ApiResponse, type Article, type ArticleSummary, type Featured
 import {
   breadcrumbJsonLd,
   clearAllJsonLd,
-  collectionJsonLd,
   organizationJsonLd,
   pageJsonLd,
   setDocumentMeta,
@@ -136,11 +135,20 @@ function parseLocation(): RouteState {
   const params = new URLSearchParams(window.location.search);
 
   if (path === "/") return { kind: "home" };
+  const parseStrictPage = (): number | null => {
+    const raw = params.get("page");
+    if (raw === null) return 1;
+    const trimmed = raw.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(n) && n >= 1 ? n : null;
+  };
   if (path === "/blog/" || path === "/blog") {
-    const rawPage = Number.parseInt(params.get("page") ?? "1", 10);
+    const parsedPage = parseStrictPage();
+    if (parsedPage === null) return { kind: "not-found" };
     return {
       kind: "blog",
-      page: Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1,
+      page: parsedPage,
       category: params.get("category")?.trim() || "all",
     };
   }
@@ -163,12 +171,12 @@ function parseLocation(): RouteState {
   }
   const categoryMatch = path.match(/^\/category\/([^/]+)\/?$/);
   if (categoryMatch) {
-    const rawPage = Number.parseInt(params.get("page") ?? "1", 10);
-    const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+    const parsedPage = parseStrictPage();
+    if (parsedPage === null) return { kind: "not-found" };
     try {
-      return { kind: "category", slug: decodeURIComponent(categoryMatch[1]!), page };
+      return { kind: "category", slug: decodeURIComponent(categoryMatch[1]!), page: parsedPage };
     } catch {
-      return { kind: "category", slug: categoryMatch[1]!, page };
+      return { kind: "category", slug: categoryMatch[1]!, page: parsedPage };
     }
   }
   const cleanStatic = path.replace(/^\/|\/$/g, "");
@@ -1498,9 +1506,9 @@ export function App() {
     [activeCategories],
   );
 
-  // Centralized route SEO (ArticleView and CategoryView manage their own richer data-driven metadata).
+  // Centralized route SEO (ArticleView, BlogArchiveView, and CategoryView manage their own richer data-driven metadata).
   useEffect(() => {
-    if (route.kind === "article" || route.kind === "category") return;
+    if (route.kind === "article" || route.kind === "category" || route.kind === "blog") return;
     clearAllJsonLd();
     const base = window.location.origin;
 
@@ -1514,19 +1522,6 @@ export function App() {
       });
       setJsonLd("website", websiteJsonLd(settings.tagline));
       setJsonLd("organization", organizationJsonLd());
-    } else if (route.kind === "blog") {
-      const desc =
-        "Browse all editorial buying guides, gift roundups, kitchen essentials, and curated Amazon recommendations from Celebrations Stuff.";
-      const isFiltered = route.category !== "all";
-      const canonical = route.page > 1 ? `${base}/blog/?page=${route.page}` : `${base}/blog/`;
-      setDocumentMeta({
-        title: route.page > 1 ? `Blog & All Buying Guides — Page ${route.page}` : "Blog & All Buying Guides",
-        description: desc,
-        canonical: isFiltered ? undefined : canonical,
-        robots: isFiltered ? "noindex, follow" : "index, follow",
-      });
-      setJsonLd("collection", collectionJsonLd("Blog & All Buying Guides", desc, canonical));
-      setJsonLd("breadcrumbs", breadcrumbJsonLd([{ name: "Home", url: `${base}/` }, { name: "Blog", url: `${base}/blog/` }]));
     } else if (route.kind === "search") {
       setDocumentMeta({
         title: route.query ? `Search: ${route.query}` : "Search Guides",

@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type ArticleSummary } from "../api";
-import { breadcrumbJsonLd, collectionJsonLd, setDocumentMeta, setJsonLd } from "../seo";
+import { breadcrumbJsonLd, clearAllJsonLd, collectionJsonLd, setDocumentMeta, setJsonLd } from "../seo";
 import { findCategoryBySlugOrName, parentGroupForCategory, slugifyCategory, type CategoryDef } from "../taxonomy";
 import {
   AdSlot,
@@ -95,7 +95,38 @@ export function BlogArchiveView({
   const activeCategories = query.data?.categories?.length ? query.data.categories : ssrCategories;
   const totalPages = Math.max(1, query.data?.totalPages ?? 1);
   const currentPage = Math.min(page, totalPages);
+  const isOutOfRange = !query.isPending && !query.isError && page > totalPages;
   const totalAll = query.data?.totalAll ?? query.data?.total ?? paged.length;
+
+  useEffect(() => {
+    if (query.isPending) return;
+    clearAllJsonLd();
+    if (isOutOfRange) {
+      setDocumentMeta({
+        title: "Page Not Found (404)",
+        description: "The requested page could not be found on Celebrations Stuff.",
+        robots: "noindex, nofollow",
+      });
+      return;
+    }
+    const base = window.location.origin;
+    const desc =
+      "Browse all editorial buying guides, gift roundups, kitchen essentials, and curated Amazon recommendations from Celebrations Stuff.";
+    const isFiltered = selectedCat !== "all";
+    const canonical = page > 1 ? `${base}/blog/?page=${page}` : `${base}/blog/`;
+    setDocumentMeta({
+      title: page > 1 ? `Blog & All Buying Guides — Page ${page}` : "Blog & All Buying Guides",
+      description: desc,
+      canonical: isFiltered ? undefined : canonical,
+      robots: isFiltered ? "noindex, follow" : "index, follow",
+    });
+    setJsonLd("collection", collectionJsonLd("Blog & All Buying Guides", desc, canonical));
+    setJsonLd("breadcrumbs", breadcrumbJsonLd([{ name: "Home", url: `${base}/` }, { name: "Blog", url: `${base}/blog/` }]));
+  }, [query.isPending, isOutOfRange, page, selectedCat]);
+
+  if (isOutOfRange) {
+    return <NotFoundView onNavigate={onNavigate} />;
+  }
 
   return (
     <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16 pt-8">
@@ -253,16 +284,27 @@ export function CategoryView({
     return parentGroup.subcategories.filter((sub) => activeLower.has(sub.name.toLowerCase()));
   }, [parentGroup, activeCategories]);
 
+  const isOutOfRange = !loading && !error && page > totalPages;
+
   useEffect(() => {
-    if (loading || !catDef) return;
+    if (loading) return;
+    clearAllJsonLd();
+    if (!catDef || isOutOfRange) {
+      setDocumentMeta({
+        title: "Page Not Found (404)",
+        description: "The requested page could not be found on Celebrations Stuff.",
+        robots: "noindex, nofollow",
+      });
+      return;
+    }
     const base = window.location.origin;
     const baseCanonical = `${base}/category/${catDef.slug}/`;
-    const canonical = currentPage > 1 ? `${baseCanonical}?page=${currentPage}` : baseCanonical;
+    const canonical = page > 1 ? `${baseCanonical}?page=${page}` : baseCanonical;
     const isIndexable = totalCount > 0;
     setDocumentMeta({
       title:
-        currentPage > 1
-          ? `${catDef.name} — Page ${currentPage} — Buying Guides & Finds`
+        page > 1
+          ? `${catDef.name} — Page ${page} — Buying Guides & Finds`
           : `${catDef.name} — Buying Guides & Finds`,
       description: catDef.blurb,
       robots: isIndexable ? "index, follow" : "noindex, follow",
@@ -278,7 +320,7 @@ export function CategoryView({
       { name: catDef.name, url: baseCanonical },
     ];
     setJsonLd("breadcrumbs", breadcrumbJsonLd(crumbs));
-  }, [loading, catDef, parentGroup, totalCount, currentPage]);
+  }, [loading, catDef, parentGroup, totalCount, page, isOutOfRange]);
 
   if (loading && !catDef) {
     return (
@@ -288,7 +330,7 @@ export function CategoryView({
     );
   }
 
-  if (!catDef) {
+  if (!catDef || isOutOfRange) {
     return <NotFoundView onNavigate={onNavigate} />;
   }
 
