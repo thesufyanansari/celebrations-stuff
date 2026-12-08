@@ -26,6 +26,7 @@
   },
   "dependencies": {
     "@types/bcrypt": "^6.0.0",
+    "@types/compression": "^1.8.1",
     "@types/cookie-parser": "^1.4.10",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
@@ -41,7 +42,6 @@
     "zod": "^4.1.12"
   },
   "devDependencies": {
-    "@types/compression": "^1.8.1",
     "drizzle-kit": "^0.31.7"
   },
   "optionalDependencies": {

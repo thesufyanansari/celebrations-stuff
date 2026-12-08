@@ -23,11 +23,21 @@ const MEM_CACHE_MAX = 64;
 const memCache = new Map<string, { buf: Buffer; contentType: string; etag: string }>();
 const inFlight = new Map<string, Promise<{ buf: Buffer; contentType: string; etag: string } | null>>();
 
-let sharpPromise: Promise<((input: Buffer) => import("sharp").Sharp) | null> | null = null;
-async function loadSharp() {
+interface SharpPipeline {
+  rotate(): SharpPipeline;
+  resize(opts: { width: number; withoutEnlargement?: boolean }): SharpPipeline;
+  webp(opts: { quality: number }): SharpPipeline;
+  toBuffer(): Promise<Buffer>;
+}
+
+type SharpFactory = (input: Buffer) => SharpPipeline;
+
+let sharpPromise: Promise<SharpFactory | null> | null = null;
+async function loadSharp(): Promise<SharpFactory | null> {
   if (!sharpPromise) {
-    sharpPromise = import("sharp")
-      .then((m) => (m.default ?? (m as unknown)) as (input: Buffer) => import("sharp").Sharp)
+    const sharpModuleName = "sharp";
+    sharpPromise = (import(sharpModuleName) as Promise<{ default?: SharpFactory }>)
+      .then((m) => (m.default ?? (m as unknown)) as SharpFactory)
       .catch(() => null);
   }
   return sharpPromise;
