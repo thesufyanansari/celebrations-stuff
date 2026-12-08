@@ -47,6 +47,10 @@ export async function fetchSettingsOrDefault(db: Db): Promise<SerializedSettings
 
 async function hydrateSummaries(db: Db, rows: ArticleSummaryRow[]): Promise<SerializedArticleSummary[]> {
   if (rows.length === 0) return [];
+  const hasSqlCount = rows.every((r) => r.productCount !== undefined && r.productCount !== null);
+  if (hasSqlCount) {
+    return rows.map((r) => toArticleSummary(r));
+  }
   const ids = rows.map((r) => r.id);
   const counts = await productCounts(db, ids);
   return rows.map((r) => toArticleSummary(r, counts.get(r.id) ?? 0));
@@ -103,15 +107,17 @@ export async function fetchHomePageData(db: Db, amazonTag: string, trendingBatch
     ? latestCandidates.filter((a) => a.id !== featuredRow.id).slice(0, 6)
     : latestCandidates.slice(0, 6);
 
-  // Batch product counts for all summary articles shown on the homepage in a single query.
+  // Use SQL-projected productCount directly when present to avoid an extra roundtrip.
   const allHomeRows: ArticleSummaryRow[] = [
     ...(featuredRow ? [featuredRow] : []),
     ...latestRows,
     ...homeLivingRows,
     ...popularRows,
   ];
-  const uniqueIds = [...new Set(allHomeRows.map((r) => r.id))];
-  const counts = await productCounts(db, uniqueIds);
+  const needsFallbackCounts = allHomeRows.some((r) => r.productCount === undefined || r.productCount === null);
+  const fallbackCounts = needsFallbackCounts
+    ? await productCounts(db, [...new Set(allHomeRows.map((r) => r.id))])
+    : new Map<number, number>();
 
   const categoryCounts: Record<string, number> = {};
   for (const group of PRIMARY_TAXONOMY) {
@@ -124,13 +130,13 @@ export async function fetchHomePageData(db: Db, amazonTag: string, trendingBatch
   }
 
   return {
-    featuredArticle: featuredRow ? toArticleSummary(featuredRow, counts.get(featuredRow.id) ?? 0) : null,
-    latestArticles: latestRows.map((r) => toArticleSummary(r, counts.get(r.id) ?? 0)),
-    homeLivingArticles: homeLivingRows.map((r) => toArticleSummary(r, counts.get(r.id) ?? 0)),
+    featuredArticle: featuredRow ? toArticleSummary(featuredRow, fallbackCounts.get(featuredRow.id) ?? 0) : null,
+    latestArticles: latestRows.map((r) => toArticleSummary(r, fallbackCounts.get(r.id) ?? 0)),
+    homeLivingArticles: homeLivingRows.map((r) => toArticleSummary(r, fallbackCounts.get(r.id) ?? 0)),
     categoryCounts,
     activeCategories: catStats.activeCategories,
     totalArticles: catStats.totalCount,
-    popular: popularRows.map((r) => toArticleSummary(r, counts.get(r.id) ?? 0)),
+    popular: popularRows.map((r) => toArticleSummary(r, fallbackCounts.get(r.id) ?? 0)),
     featuredProducts: trendingPool.slice(0, trendingBatchLimit),
     featuredProductsTotal: trendingPool.length,
   };

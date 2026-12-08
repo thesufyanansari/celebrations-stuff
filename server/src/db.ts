@@ -121,12 +121,14 @@ export type DbConnectivityResult =
   | { ok: true; summary: DbConfigSummary }
   | { ok: false; summary: DbConfigSummary | null; error: unknown };
 
-/** Run a lightweight SELECT 1 probe for startup diagnostics. */
+/** Run a lightweight SELECT 1 probe and pre-warm concurrent pool connections at startup. */
 export async function verifyDbConnection(): Promise<DbConnectivityResult> {
   let summary: DbConfigSummary | null = null;
   try {
     summary = getDbConfigSummary();
     await getPool().query("SELECT 1");
+    // Pre-warm concurrent connections so the first uncached request with parallel queries skips cold TCP/TLS setup.
+    await Promise.all(Array.from({ length: 3 }, () => getPool().query("SELECT 1"))).catch(() => {});
     return { ok: true, summary };
   } catch (error) {
     return { ok: false, summary, error };

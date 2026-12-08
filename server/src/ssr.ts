@@ -367,10 +367,9 @@ function renderMarkdownHtml(
               const category = target ? target.category : "Buying Guide";
               return `
               <a href="/blog/${encodeURIComponent(slug)}/" class="group flex items-center gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-sm transition hover:border-[var(--border-strong)] hover:shadow-md">
-                ${
-                  target?.coverImageUrl
-                    ? `<img ${renderResponsiveImgAttrs(target.coverImageUrl, "96px", 160)} alt="${escapeHtml(title)}" width="200" height="125" class="aspect-[16/10] w-24 shrink-0 rounded object-cover" loading="lazy" decoding="async" />`
-                    : ""
+                ${target?.coverImageUrl
+                  ? `<img ${renderResponsiveImgAttrs(target.coverImageUrl, "96px", 160)} alt="${escapeHtml(title)}" width="200" height="125" class="aspect-[16/10] w-24 shrink-0 rounded object-cover" loading="lazy" decoding="async" />`
+                  : ""
                 }
                 <div class="min-w-0">
                   <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--accent-soft)]">${escapeHtml(category)}</span>
@@ -679,10 +678,23 @@ export async function renderSsrPage(
   };
 
   let serializedSettings: Awaited<ReturnType<typeof fetchSettingsOrDefault>>;
+  let prefetchedHome: Awaited<ReturnType<typeof fetchHomePageData>> | null = null;
   try {
-    serializedSettings = cacheable
-      ? await getCachedSettings(db)
-      : await fetchSettingsOrDefault(db);
+    if (pathname === "/") {
+      const [s, h] = await Promise.all([
+        cacheable ? getCachedSettings(db) : fetchSettingsOrDefault(db),
+        fetchHomePageData(db, "", 6),
+      ]);
+      serializedSettings = s;
+      prefetchedHome = {
+        ...h,
+        featuredProducts: h.featuredProducts.map((p) => ({ ...p, amazonUrl: withTag(p.amazonUrl, s.amazonTag) })),
+      };
+    } else {
+      serializedSettings = cacheable
+        ? await getCachedSettings(db)
+        : await fetchSettingsOrDefault(db);
+    }
   } catch (err) {
     log("error", "ssr database fetch failed", { path: pathname, error: String(err) });
     const html = injectHeadAndBody(shell, {
@@ -701,7 +713,7 @@ export async function renderSsrPage(
     // 1. Homepage: /
     if (pathname === "/") {
       const canonical = `${siteUrl}/`;
-      const homePage = await fetchHomePageData(db, amazonTag, 6);
+      const homePage = prefetchedHome!;
       const feat = homePage.featuredArticle;
       const featuredSizes = "(max-width: 768px) 100vw, 560px";
       const featuredImgProps = feat?.coverImageUrl ? responsiveImageProps(feat.coverImageUrl, featuredSizes, 800) : null;
@@ -719,9 +731,8 @@ export async function renderSsrPage(
             <a href="/blog/" class="inline-flex min-h-[46px] items-center rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-7 py-3 text-sm font-bold text-[var(--text)]">Browse All Guides</a>
           </div>
         </section>
-        ${
-          feat
-            ? `<section class="mt-10" aria-labelledby="featured-heading">
+        ${feat
+          ? `<section class="mt-10" aria-labelledby="featured-heading">
                 <h2 id="featured-heading" class="font-display text-2xl sm:text-3xl">Featured Buying Guide</h2>
                 <article class="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
                   <div class="grid md:grid-cols-2">
@@ -733,11 +744,10 @@ export async function renderSsrPage(
                   </div>
                 </article>
               </section>`
-            : ""
+          : ""
         }
-        ${
-          homePage.featuredProducts.length > 0
-            ? `<section class="mt-14" aria-labelledby="finds-heading">
+        ${homePage.featuredProducts.length > 0
+          ? `<section class="mt-14" aria-labelledby="finds-heading">
                 <div class="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--border)] pb-3">
                   <div class="flex flex-wrap items-baseline gap-3">
                     <h2 id="finds-heading" class="font-display text-2xl sm:text-3xl">Trending Amazon Finds</h2>
@@ -746,24 +756,24 @@ export async function renderSsrPage(
                 </div>
                 <div class="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
                   ${homePage.featuredProducts
-                    .slice(0, 3)
-                    .map((p, i) => {
-                      const visibility = i === 0 ? "flex" : i === 1 ? "hidden sm:flex" : "hidden lg:flex";
-                      return renderTrendingProductCardHtml(p, amazonTag, visibility);
-                    })
-                    .join("\n")}
+            .slice(0, 3)
+            .map((p, i) => {
+              const visibility = i === 0 ? "flex" : i === 1 ? "hidden sm:flex" : "hidden lg:flex";
+              return renderTrendingProductCardHtml(p, amazonTag, visibility);
+            })
+            .join("\n")}
                 </div>
               </section>`
-            : ""
+          : ""
         }
         <section class="mt-10">
           <h2>Latest Articles</h2>
           <ul>${homePage.latestArticles
-            .map(
-              (a) =>
-                `<li><article><h3><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h3><p>${escapeHtml(a.excerpt)}</p></article></li>`,
-            )
-            .join("")}</ul>
+          .map(
+            (a) =>
+              `<li><article><h3><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h3><p>${escapeHtml(a.excerpt)}</p></article></li>`,
+          )
+          .join("")}</ul>
         </section>`;
 
       const html = injectHeadAndBody(shell, {
@@ -774,12 +784,12 @@ export async function renderSsrPage(
         ogType: "website",
         ...(featuredImgProps
           ? {
-              preloadImage: {
-                href: featuredImgProps.src,
-                imageSrcSet: featuredImgProps.srcSet,
-                imageSizes: featuredImgProps.sizes,
-              },
-            }
+            preloadImage: {
+              href: featuredImgProps.src,
+              imageSrcSet: featuredImgProps.srcSet,
+              imageSizes: featuredImgProps.sizes,
+            },
+          }
           : {}),
         jsonLd: [
           {
@@ -837,11 +847,11 @@ export async function renderSsrPage(
           <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(descText)}</p>
           <ul class="mt-6 space-y-4">
             ${archive.articles
-              .map(
-                (a) =>
-                  `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
-              )
-              .join("")}
+          .map(
+            (a) =>
+              `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
+          )
+          .join("")}
           </ul>
           ${renderSsrPagination("/blog/", archive.page, archive.totalPages, categoryFilter ? { category: categoryFilter } : {})}
         </section>`;
@@ -932,9 +942,8 @@ export async function renderSsrPage(
         <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li><a href="/category/${catSlug}/">${escapeHtml(article.category)}</a></li><li>/</li><li>${escapeHtml(article.title)}</li></ol></nav>
         <article class="mt-4">
           <h1 class="font-display text-4xl">${escapeHtml(article.title)}</h1>
-          <p class="mt-2 text-sm text-[var(--text-muted)]">Published ${escapeHtml(publishedIso.slice(0, 10))}${
-            updatedIso.slice(0, 10) !== publishedIso.slice(0, 10) ? ` · Updated ${escapeHtml(updatedIso.slice(0, 10))}` : ""
-          }</p>
+          <p class="mt-2 text-sm text-[var(--text-muted)]">Published ${escapeHtml(publishedIso.slice(0, 10))}${updatedIso.slice(0, 10) !== publishedIso.slice(0, 10) ? ` · Updated ${escapeHtml(updatedIso.slice(0, 10))}` : ""
+        }</p>
           ${article.excerpt ? `<p class="mt-3 text-lg">${escapeHtml(article.excerpt)}</p>` : ""}
           <p class="mt-4 text-xs text-[var(--text-muted)]">${escapeHtml(disclosure)}</p>
           ${coverHtml}
@@ -953,12 +962,12 @@ export async function renderSsrPage(
         ogImage: article.coverImageUrl || undefined,
         ...(articleCoverProps
           ? {
-              preloadImage: {
-                href: articleCoverProps.src,
-                imageSrcSet: articleCoverProps.srcSet,
-                imageSizes: articleCoverProps.sizes,
-              },
-            }
+            preloadImage: {
+              href: articleCoverProps.src,
+              imageSrcSet: articleCoverProps.srcSet,
+              imageSizes: articleCoverProps.sizes,
+            },
+          }
           : {}),
         publishedTime: publishedIso,
         modifiedTime: updatedIso,
@@ -1059,17 +1068,16 @@ export async function renderSsrPage(
         <section class="mt-4">
           <h1 class="font-display text-4xl">${escapeHtml(catDef.name)}</h1>
           <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(catDef.blurb)}</p>
-          ${
-            catResult.articles.length > 0
-              ? `<ul class="mt-6 space-y-4">${catResult.articles
-                  .map(
-                    (a) =>
-                      `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
-                  )
-                  .join("")}</ul>
+          ${catResult.articles.length > 0
+          ? `<ul class="mt-6 space-y-4">${catResult.articles
+            .map(
+              (a) =>
+                `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
+            )
+            .join("")}</ul>
                 ${renderSsrPagination(`/category/${catDef.slug}/`, catResult.page, catResult.totalPages)}`
-              : `<p class="mt-6">Guides in ${escapeHtml(catDef.name)} are currently in preparation. Explore our <a href="/blog/">all buying guides</a> or <a href="/category/home-and-living/">Home &amp; Living</a>.</p>`
-          }
+          : `<p class="mt-6">Guides in ${escapeHtml(catDef.name)} are currently in preparation. Explore our <a href="/blog/">all buying guides</a> or <a href="/category/home-and-living/">Home &amp; Living</a>.</p>`
+        }
         </section>`;
 
       const html = injectHeadAndBody(shell, {
@@ -1131,13 +1139,12 @@ export async function renderSsrPage(
             <input id="ssr-search" name="q" value="${escapeHtml(q)}" />
             <button type="submit">Search</button>
           </form>
-          ${
-            q
-              ? `<ul class="mt-6 space-y-3">${searchResult.articles
-                  .map((a) => `<li><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></li>`)
-                  .join("")}</ul>`
-              : ""
-          }
+          ${q
+          ? `<ul class="mt-6 space-y-3">${searchResult.articles
+            .map((a) => `<li><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></li>`)
+            .join("")}</ul>`
+          : ""
+        }
         </section>`;
       const html = injectHeadAndBody(shell, {
         title: q ? `Search: ${q}` : "Search Guides",
@@ -1218,11 +1225,11 @@ export async function renderSsrPage(
           <h1 class="font-display text-4xl">${escapeHtml(page.title)}</h1>
           <p class="mt-3 text-lg text-[var(--text-muted)]">${escapeHtml(page.intro)}</p>
           ${page.sections
-            .map(
-              (s) =>
-                `<section class="mt-6"><h2>${escapeHtml(s.heading)}</h2>${s.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}</section>`,
-            )
-            .join("")}
+          .map(
+            (s) =>
+              `<section class="mt-6"><h2>${escapeHtml(s.heading)}</h2>${s.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}</section>`,
+          )
+          .join("")}
         </article>`;
 
       const html = injectHeadAndBody(shell, {

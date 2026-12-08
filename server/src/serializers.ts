@@ -28,6 +28,7 @@ export interface ArticleSummaryRow {
   createdAt: Date | string;
   updatedAt: Date | string;
   readTimeMinutes?: number | string | null;
+  productCount?: number | string | null;
 }
 
 /** Lightweight summary column projection (excludes longtext `content` and `tags`). */
@@ -44,11 +45,14 @@ export const articleSummaryColumns = {
   createdAt: articles.createdAt,
   updatedAt: articles.updatedAt,
   readTimeMinutes: sql<number>`GREATEST(1, ROUND(CHAR_LENGTH(${articles.content}) / 1150))`,
+  productCount: sql<number>`(SELECT COUNT(*) FROM article_products ap WHERE ap.article_id = ${articles.id})`,
 };
 
 /** Lightweight article summary DTO — never includes full article `content`. */
-export function toArticleSummary(row: ArticleSummaryRow, productCount: number) {
+export function toArticleSummary(row: ArticleSummaryRow, productCount = 0) {
   const rt = Number(row.readTimeMinutes);
+  const resolvedProductCount =
+    row.productCount !== undefined && row.productCount !== null ? Number(row.productCount) : productCount;
   return {
     id: row.id,
     title: row.title,
@@ -61,7 +65,7 @@ export function toArticleSummary(row: ArticleSummaryRow, productCount: number) {
     views: row.views,
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
-    productCount,
+    productCount: Number.isFinite(resolvedProductCount) ? resolvedProductCount : productCount,
     readTimeMinutes: Number.isFinite(rt) && rt > 0 ? Math.round(rt) : 1,
   };
 }
@@ -409,7 +413,115 @@ export async function getTrendingProductsPool(
   amazonTag: string,
   maxPool = 48,
   referenceDate: Date = new Date(),
+  latestPublishedAt?: Date | string,
 ) {
+  const seenAsins = new Set<string>();
+  const seenKeys = new Set<string>();
+  const deduplicated: Array<
+    ReturnType<typeof toProduct> & {
+      articleTitle: string;
+      articleSlug: string;
+      articleCategory: string;
+    }
+  > = [];
+
+  const targetPool = 72;
+  let newestArticleCreatedAt: Date | string | undefined = latestPublishedAt;
+
+  // Fast single-JOIN query scoped to the newest 20 published articles (avoids filesorting all products).
+  try {
+    const topArticles = db
+      .select({
+        id: articles.id,
+        title: articles.title,
+        slug: articles.slug,
+        category: articles.category,
+        createdAt: articles.createdAt,
+      })
+      .from(articles)
+      .where(eq(articles.status, "published"))
+      .orderBy(desc(articles.createdAt), desc(articles.id))
+      .limit(20)
+      .as("top_articles");
+
+    const joinedRows = await db
+      .select({
+        product: {
+          id: products.id,
+          title: products.title,
+          imageUrl: products.imageUrl,
+          price: products.price,
+          shortNote: products.shortNote,
+          amazonUrl: products.amazonUrl,
+          badge: products.badge,
+          sortOrder: products.sortOrder,
+          asin: products.asin,
+        },
+        articleProduct: {
+          articleId: articleProducts.articleId,
+          shortNote: articleProducts.shortNote,
+          badge: articleProducts.badge,
+          sortOrder: articleProducts.sortOrder,
+        },
+        articleTitle: topArticles.title,
+        articleSlug: topArticles.slug,
+        articleCategory: topArticles.category,
+        articleCreatedAt: topArticles.createdAt,
+      })
+      .from(topArticles)
+      .innerJoin(articleProducts, eq(articleProducts.articleId, topArticles.id))
+      .innerJoin(products, eq(articleProducts.productId, products.id))
+      .orderBy(desc(topArticles.createdAt), desc(topArticles.id), asc(articleProducts.sortOrder), asc(articleProducts.id))
+      .limit(150);
+
+    if (joinedRows.length > 0) {
+      if (!newestArticleCreatedAt) newestArticleCreatedAt = joinedRows[0]!.articleCreatedAt;
+      for (const row of joinedRows) {
+        const asin = row.product.asin || extractAsin(row.product.amazonUrl);
+        const key = asin || row.product.title.toLowerCase().trim();
+        if (asin && seenAsins.has(asin)) continue;
+        if (seenKeys.has(key)) continue;
+
+        if (asin) seenAsins.add(asin);
+        seenKeys.add(key);
+
+        deduplicated.push({
+          ...toProduct({
+            ...row.product,
+            articleId: row.articleProduct.articleId,
+            shortNote: row.articleProduct.shortNote,
+            badge: row.articleProduct.badge,
+            sortOrder: row.articleProduct.sortOrder,
+          }),
+          amazonUrl: withTag(row.product.amazonUrl, amazonTag),
+          articleTitle: row.articleTitle,
+          articleSlug: row.articleSlug,
+          articleCategory: row.articleCategory,
+        });
+        if (deduplicated.length >= targetPool) break;
+      }
+
+      if (deduplicated.length >= maxPool || joinedRows.length < 150) {
+        if (deduplicated.length === 0) return [];
+        const refMs = new Date(newestArticleCreatedAt ?? referenceDate).getTime();
+        const msPerDay = 86_400_000;
+        const articleEpochDay = Math.floor(refMs / msPerDay);
+        const refEpochDay = Math.floor(referenceDate.getTime() / msPerDay);
+        const elapsedDays = Math.max(0, refEpochDay - articleEpochDay);
+        const offset = (elapsedDays * 3) % deduplicated.length;
+        const rotated = [...deduplicated.slice(offset), ...deduplicated.slice(0, offset)];
+        return rotated.slice(0, maxPool);
+      }
+    }
+  } catch {
+    // Fall back to multi-batch legacy path if article_products table is unavailable
+  }
+
+  // Fallback path (pre-migration legacy schemas or heavy duplicate saturation beyond 350 rows)
+  seenAsins.clear();
+  seenKeys.clear();
+  deduplicated.length = 0;
+
   const pubArticles = await db
     .select({
       id: articles.id,
@@ -424,18 +536,6 @@ export async function getTrendingProductsPool(
 
   if (pubArticles.length === 0) return [];
 
-  const seenAsins = new Set<string>();
-  const seenKeys = new Set<string>();
-  const deduplicated: Array<
-    ReturnType<typeof toProduct> & {
-      articleTitle: string;
-      articleSlug: string;
-      articleCategory: string;
-    }
-  > = [];
-
-  // Process in chunks starting with the newest 30 articles so we don't scan all 500+ older articles unnecessarily.
-  const targetPool = 72;
   const chunkSizes = [30, 80, pubArticles.length];
   let cursor = 0;
   for (const size of chunkSizes) {
