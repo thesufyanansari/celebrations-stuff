@@ -30,6 +30,7 @@
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
     "bcrypt": "^6.0.0",
+    "compression": "^1.8.2",
     "cookie-parser": "^1.4.7",
     "drizzle-orm": "^0.44.7",
     "express": "^5.1.0",
@@ -40,6 +41,10 @@
     "zod": "^4.1.12"
   },
   "devDependencies": {
+    "@types/compression": "^1.8.1",
     "drizzle-kit": "^0.31.7"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.35.6"
   }
 }

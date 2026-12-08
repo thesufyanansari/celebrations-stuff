@@ -553,3 +553,76 @@ export function parseArticleSections<T extends ArticleProductLike>(
   return { sections, unassigned };
 }
 
+const PROXIED_COVER_HOSTS = new Set([
+  "i.postimg.cc",
+  "postimg.cc",
+  "drive.google.com",
+  "lh3.googleusercontent.com",
+]);
+
+const AMAZON_SIZE_RE = /(\._(?:AC_)?SL\d+_\.|\._AC_\.)(jpg|jpeg|png|webp)$/i;
+
+/**
+ * Shared responsive image URL helper for SSR HTML and preload tags.
+ * - Amazon images stay directly on m.media-amazon.com using native _AC_SL{w}_ sizing.
+ * - Site-owned covers (Postimg / Google Drive) route through /api/media/image for WebP resizing & CDN caching.
+ */
+export function responsiveImageProps(
+  url: string,
+  sizes: string,
+  defaultWidth = 480,
+): { src: string; srcSet?: string; sizes?: string } {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+
+    if (host.endsWith("media-amazon.com") || host.endsWith("ssl-images-amazon.com")) {
+      if (AMAZON_SIZE_RE.test(u.pathname)) {
+        const makeAmazon = (w: number) => {
+          const copy = new URL(u.toString());
+          copy.pathname = copy.pathname.replace(AMAZON_SIZE_RE, (_, __, ext) => `._AC_SL${w}_.${ext}`);
+          return copy.toString();
+        };
+        const defW = defaultWidth >= 700 ? 800 : 500;
+        const widths = defaultWidth >= 700 ? [360, 500, 800] : [360, 500];
+        return {
+          src: makeAmazon(defW),
+          srcSet: widths.map((w) => `${makeAmazon(w)} ${w}w`).join(", "),
+          sizes,
+        };
+      }
+      return { src: url };
+    }
+
+    if (PROXIED_COVER_HOSTS.has(host)) {
+      const makeMedia = (w: number) => `/api/media/image?url=${encodeURIComponent(url)}&w=${w}`;
+      const defW = defaultWidth >= 1000 ? 1200 : defaultWidth >= 700 ? 800 : defaultWidth >= 560 ? 640 : 480;
+      const widths = defaultWidth >= 700 ? [160, 480, 640, 800, 1200] : [160, 480, 640];
+      return {
+        src: makeMedia(defW),
+        srcSet: widths.map((w) => `${makeMedia(w)} ${w}w`).join(", "),
+        sizes,
+      };
+    }
+
+    if (host === "images.unsplash.com") {
+      const makeUnsplash = (w: number) => {
+        const copy = new URL(u.toString());
+        copy.searchParams.set("w", String(w));
+        copy.searchParams.set("auto", "format");
+        copy.searchParams.set("fit", "crop");
+        copy.searchParams.set("q", "80");
+        return `${copy.toString()} ${w}w`;
+      };
+      return {
+        src: url,
+        srcSet: [makeUnsplash(480), makeUnsplash(800), makeUnsplash(1200)].join(", "),
+        sizes,
+      };
+    }
+  } catch {
+    // Return as-is for malformed URLs
+  }
+  return { src: url };
+}
+

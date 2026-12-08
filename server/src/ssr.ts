@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Request, Response } from "express";
 import type { Db } from "./db.js";
-import { escapeHtml, log, parseArticleSections, plainText, slugToTitleFallback, withTag } from "./lib.js";
+import { escapeHtml, log, parseArticleSections, plainText, responsiveImageProps, slugToTitleFallback, withTag } from "./lib.js";
 import { getPublishedCategoryStats, toProduct } from "./serializers.js";
 import {
   fetchArticleDetailData,
@@ -16,6 +16,7 @@ import {
   parentGroupForCategory,
   type CategoryDef,
 } from "./taxonomy.js";
+import { getCachedHtml, isRequestCacheablePublic, normalizeSsrCacheKey, setCachedHtml } from "./cache.js";
 
 const BLOG_PAGE_SIZE = 12;
 const CATEGORY_PAGE_SIZE = 20;
@@ -182,6 +183,14 @@ function safeJsonLd(data: unknown): string {
 
 type ProductRow = ReturnType<typeof toProduct>;
 
+function renderResponsiveImgAttrs(url: string, sizes: string, defaultWidth: number): string {
+  const props = responsiveImageProps(url, sizes, defaultWidth);
+  const parts = [`src="${escapeHtml(props.src)}"`];
+  if (props.srcSet) parts.push(`srcset="${escapeHtml(props.srcSet)}"`);
+  if (props.sizes) parts.push(`sizes="${escapeHtml(props.sizes)}"`);
+  return parts.join(" ");
+}
+
 function renderInlineProductHtml(
   prod: {
     id: number;
@@ -196,7 +205,6 @@ function renderInlineProductHtml(
   rank?: number,
 ): string {
   const taggedUrl = withTag(prod.amazonUrl || "", amazonTag);
-  const eager = typeof rank === "number" && rank <= 2;
   const rankHtml = typeof rank === "number"
     ? `<span class="rounded-full bg-[var(--surface)]/95 px-2.5 py-1 text-[11px] font-bold text-[var(--text)] shadow-sm ring-1 ring-[var(--border)]">#${rank}</span>`
     : "";
@@ -209,7 +217,7 @@ function renderInlineProductHtml(
       : "";
 
   const imageHtml = prod.imageUrl
-    ? `<img src="${escapeHtml(prod.imageUrl)}" alt="${escapeHtml(prod.title)}" width="400" height="300" loading="${eager ? "eager" : "lazy"}" decoding="async" class="h-full w-full object-contain" />`
+    ? `<img ${renderResponsiveImgAttrs(prod.imageUrl, "(max-width: 640px) 85vw, 360px", 500)} alt="${escapeHtml(prod.title)}" width="400" height="300" loading="lazy" decoding="async" class="h-full w-full object-contain" />`
     : `<div class="flex aspect-[4/3] w-full items-center justify-center bg-[var(--surface-alt)] text-sm font-medium text-[var(--text-muted)]">Product Photo</div>`;
 
   const priceHtml = prod.price
@@ -273,7 +281,7 @@ function renderTrendingProductCardHtml(
 ): string {
   const taggedUrl = withTag(p.amazonUrl ?? "", amazonTag);
   const imageHtml = p.imageUrl
-    ? `<img src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(p.title)}" width="400" height="300" loading="lazy" decoding="async" class="h-full w-full object-contain object-center" />`
+    ? `<img ${renderResponsiveImgAttrs(p.imageUrl, "(max-width: 640px) 85vw, 320px", 500)} alt="${escapeHtml(p.title)}" width="400" height="300" loading="lazy" decoding="async" class="h-full w-full object-contain object-center" />`
     : `<div class="flex h-full w-full items-center justify-center bg-[var(--surface-alt)] text-sm font-medium text-[var(--text-muted)]">Product Photo</div>`;
 
   const badgeHtml = p.badge
@@ -293,17 +301,15 @@ function renderTrendingProductCardHtml(
         <h3 class="mt-1.5 font-display text-base sm:text-lg font-bold leading-snug line-clamp-3 text-[var(--text)]">
           ${escapeHtml(p.title)}
         </h3>
-        ${
-          p.shortNote
-            ? `<p class="mt-1.5 line-clamp-2 text-sm leading-relaxed text-[var(--text-muted)]">${escapeHtml(p.shortNote)}</p>`
-            : ""
-        }
+        ${p.shortNote
+      ? `<p class="mt-1.5 line-clamp-2 text-sm leading-relaxed text-[var(--text-muted)]">${escapeHtml(p.shortNote)}</p>`
+      : ""
+    }
         <div class="mt-auto pt-4">
-          ${
-            p.price
-              ? `<p class="mb-2 text-xs font-medium text-[var(--text-muted)]">Listed: <strong class="font-bold text-[var(--text)]">${escapeHtml(p.price)}</strong></p>`
-              : ""
-          }
+          ${p.price
+      ? `<p class="mb-2 text-xs font-medium text-[var(--text-muted)]">Listed: <strong class="font-bold text-[var(--text)]">${escapeHtml(p.price)}</strong></p>`
+      : ""
+    }
           <a href="${escapeHtml(taggedUrl)}" target="_blank" rel="sponsored noopener noreferrer" class="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:bg-[var(--accent-dark)]">
             Buy Now <span aria-hidden="true">&rarr;</span>
           </a>
@@ -363,12 +369,12 @@ function renderMarkdownHtml(
               <a href="/blog/${encodeURIComponent(slug)}/" class="group flex items-center gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-sm transition hover:border-[var(--border-strong)] hover:shadow-md">
                 ${
                   target?.coverImageUrl
-                    ? `<img src="${escapeHtml(target.coverImageUrl)}" alt="${escapeHtml(title)}" class="aspect-[16/10] w-24 shrink-0 rounded object-cover" loading="lazy" />`
+                    ? `<img ${renderResponsiveImgAttrs(target.coverImageUrl, "96px", 160)} alt="${escapeHtml(title)}" width="200" height="125" class="aspect-[16/10] w-24 shrink-0 rounded object-cover" loading="lazy" decoding="async" />`
                     : ""
                 }
                 <div class="min-w-0">
                   <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--accent-soft)]">${escapeHtml(category)}</span>
-                  <h4 class="font-display text-base font-bold text-[var(--text)] group-hover:text-[var(--accent)] line-clamp-2">${escapeHtml(title)}</h4>
+                  <h3 class="font-display text-base font-bold text-[var(--text)] group-hover:text-[var(--accent)] line-clamp-2">${escapeHtml(title)}</h3>
                 </div>
               </a>`;
             })
@@ -422,10 +428,32 @@ function renderMarkdownHtml(
   return `${sectionsHtml}\n${unassignedHtml}`;
 }
 
+const shellCache = new Map<string, string>();
+
 function readShellHtml(clientDist: string): string | null {
+  const cached = shellCache.get(clientDist);
+  if (cached) return cached;
   const indexPath = path.join(clientDist, "index.html");
   if (!fs.existsSync(indexPath)) return null;
-  return fs.readFileSync(indexPath, "utf8");
+  let html = fs.readFileSync(indexPath, "utf8");
+  // Inline the bundled stylesheet to eliminate the render-blocking external CSS roundtrip.
+  html = html.replace(
+    /<link\b[^>]*rel=["']stylesheet["'][^>]*href=["'](\/assets\/[^"']+\.css)["'][^>]*>/i,
+    (fullTag, hrefPath: string) => {
+      try {
+        const cssFile = path.join(clientDist, hrefPath.replace(/^\//, ""));
+        if (fs.existsSync(cssFile)) {
+          const cssText = fs.readFileSync(cssFile, "utf8");
+          return `<style>${cssText}</style>`;
+        }
+      } catch {
+        // Fallback to external link tag
+      }
+      return fullTag;
+    },
+  );
+  shellCache.set(clientDist, html);
+  return html;
 }
 
 function injectHeadAndBody(
@@ -437,6 +465,7 @@ function injectHeadAndBody(
     canonical?: string;
     ogType?: "website" | "article";
     ogImage?: string;
+    preloadImage?: { href: string; imageSrcSet?: string; imageSizes?: string };
     publishedTime?: string;
     modifiedTime?: string;
     section?: string;
@@ -460,6 +489,19 @@ function injectHeadAndBody(
 
   if (opts.canonical) {
     headTags.push(`<link rel="canonical" href="${escapeHtml(opts.canonical)}" data-seo="managed" />`);
+  }
+  if (opts.preloadImage) {
+    const attrs = [
+      `rel="preload"`,
+      `as="image"`,
+      `href="${escapeHtml(opts.preloadImage.href)}"`,
+      opts.preloadImage.imageSrcSet ? `imagesrcset="${escapeHtml(opts.preloadImage.imageSrcSet)}"` : "",
+      opts.preloadImage.imageSizes ? `imagesizes="${escapeHtml(opts.preloadImage.imageSizes)}"` : "",
+      `fetchpriority="high"`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    headTags.push(`<link ${attrs} />`);
   }
 
   headTags.push(
@@ -599,17 +641,48 @@ export async function renderSsrPage(
       title: pathname === "/admin/login" ? "Admin Sign In" : "Admin Dashboard",
       description: "Private administration area.",
       robots: "noindex, nofollow",
-      bodyHtml: `<main class="mx-auto max-w-md px-4 py-16"><h1>${
-        pathname === "/admin/login" ? "Admin Sign In" : "Admin Dashboard"
-      }</h1><p>Loading admin workspace…</p></main>`,
+      bodyHtml: `<main class="mx-auto max-w-md px-4 py-16"><h1>${pathname === "/admin/login" ? "Admin Sign In" : "Admin Dashboard"
+        }</h1><p>Loading admin workspace…</p></main>`,
     });
     res.type("text/html").send(html);
     return;
   }
 
+  const cacheable = isRequestCacheablePublic(req);
+  const cacheKey = cacheable ? normalizeSsrCacheKey(req) : null;
+
+  if (cacheKey) {
+    const cached = getCachedHtml(cacheKey);
+    if (cached) {
+      if (cached.headers) {
+        for (const [k, v] of Object.entries(cached.headers)) res.setHeader(k, v);
+      }
+      res.setHeader("Cache-Control", "public, max-age=30, must-revalidate");
+      res.setHeader("X-Cache", "HIT");
+      res.status(cached.status).type("text/html").send(cached.html);
+      return;
+    }
+  }
+
+  const sendRendered = (html: string, status = 200, extraHeaders?: Record<string, string>) => {
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
+    }
+    if (status === 200 && cacheable) {
+      if (cacheKey) setCachedHtml(cacheKey, { status, html, headers: extraHeaders });
+      res.setHeader("Cache-Control", "public, max-age=30, must-revalidate");
+      res.setHeader("X-Cache", "MISS");
+    } else {
+      res.setHeader("Cache-Control", "private, no-store");
+    }
+    res.status(status).type("text/html").send(html);
+  };
+
   let serializedSettings: Awaited<ReturnType<typeof fetchSettingsOrDefault>>;
   try {
-    serializedSettings = await fetchSettingsOrDefault(db);
+    serializedSettings = cacheable
+      ? await getCachedSettings(db)
+      : await fetchSettingsOrDefault(db);
   } catch (err) {
     log("error", "ssr database fetch failed", { path: pathname, error: String(err) });
     const html = injectHeadAndBody(shell, {
@@ -618,7 +691,7 @@ export async function renderSsrPage(
       robots: "noindex, follow",
       bodyHtml: `<main class="mx-auto max-w-4xl px-4 py-16"><h1>Celebrations Stuff</h1><p>Loading editorial content…</p></main>`,
     });
-    res.status(503).type("text/html").send(html);
+    sendRendered(html, 503);
     return;
   }
 
@@ -630,9 +703,11 @@ export async function renderSsrPage(
       const canonical = `${siteUrl}/`;
       const homePage = await fetchHomePageData(db, amazonTag, 6);
       const feat = homePage.featuredArticle;
+      const featuredSizes = "(max-width: 768px) 100vw, 560px";
+      const featuredImgProps = feat?.coverImageUrl ? responsiveImageProps(feat.coverImageUrl, featuredSizes, 800) : null;
       const featuredCoverHtml =
-        feat && feat.coverImageUrl
-          ? `<a href="/blog/${encodeURIComponent(feat.slug)}/" aria-label="${escapeHtml(feat.title)}" class="block bg-[var(--surface-alt)]"><img src="${escapeHtml(feat.coverImageUrl)}" alt="${escapeHtml(feat.title)}" width="1200" height="750" loading="eager" fetchpriority="high" decoding="async" class="aspect-[16/10] h-full w-full object-cover" /></a>`
+        feat && featuredImgProps
+          ? `<a href="/blog/${encodeURIComponent(feat.slug)}/" aria-label="${escapeHtml(feat.title)}" class="block bg-[var(--surface-alt)]"><img ${renderResponsiveImgAttrs(feat.coverImageUrl, featuredSizes, 800)} alt="${escapeHtml(feat.title)}" width="1200" height="750" loading="eager" fetchpriority="high" decoding="async" class="aspect-[16/10] h-full w-full object-cover" /></a>`
           : "";
 
       const mainHtml = `
@@ -697,6 +772,15 @@ export async function renderSsrPage(
         robots: "index, follow",
         canonical,
         ogType: "website",
+        ...(featuredImgProps
+          ? {
+              preloadImage: {
+                href: featuredImgProps.src,
+                imageSrcSet: featuredImgProps.srcSet,
+                imageSizes: featuredImgProps.sizes,
+              },
+            }
+          : {}),
         jsonLd: [
           {
             id: "website",
@@ -731,7 +815,7 @@ export async function renderSsrPage(
           homePage,
         },
       });
-      res.type("text/html").send(html);
+      sendRendered(html, 200);
       return;
     }
 
@@ -803,7 +887,7 @@ export async function renderSsrPage(
           },
         },
       });
-      res.type("text/html").send(html);
+      sendRendered(html, 200);
       return;
     }
 
@@ -836,8 +920,12 @@ export async function renderSsrPage(
 
       const referencedMap = new Map(referencedArticles.map((a) => [a.slug, a]));
       const bodyContent = renderMarkdownHtml(article.content, article.title, articleProducts, amazonTag, referencedMap);
-      const coverHtml = article.coverImageUrl
-        ? `<div class="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)]"><img src="${escapeHtml(article.coverImageUrl)}" alt="${escapeHtml(article.title)}" width="1200" height="675" loading="eager" fetchpriority="high" decoding="async" class="aspect-[16/9] w-full object-cover" /></div>`
+      const articleCoverSizes = "(max-width: 1024px) 100vw, 760px";
+      const articleCoverProps = article.coverImageUrl
+        ? responsiveImageProps(article.coverImageUrl, articleCoverSizes, 800)
+        : null;
+      const coverHtml = articleCoverProps
+        ? `<div class="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)]"><img ${renderResponsiveImgAttrs(article.coverImageUrl, articleCoverSizes, 800)} alt="${escapeHtml(article.title)}" width="1200" height="675" loading="eager" fetchpriority="high" decoding="async" class="aspect-[16/9] w-full object-cover" /></div>`
         : "";
 
       const mainHtml = `
@@ -863,6 +951,15 @@ export async function renderSsrPage(
         canonical,
         ogType: "article",
         ogImage: article.coverImageUrl || undefined,
+        ...(articleCoverProps
+          ? {
+              preloadImage: {
+                href: articleCoverProps.src,
+                imageSrcSet: articleCoverProps.srcSet,
+                imageSizes: articleCoverProps.sizes,
+              },
+            }
+          : {}),
         publishedTime: publishedIso,
         modifiedTime: updatedIso,
         section: article.category,
@@ -916,7 +1013,7 @@ export async function renderSsrPage(
           },
         },
       });
-      res.type("text/html").send(html);
+      sendRendered(html, 200);
       return;
     }
 
@@ -941,9 +1038,7 @@ export async function renderSsrPage(
       const canonical = catResult.page > 1 ? `${baseCanonical}?page=${catResult.page}` : baseCanonical;
       const isIndexable = catResult.total > 0;
       const robots = isIndexable ? "index, follow" : "noindex, follow";
-      if (!isIndexable) {
-        res.setHeader("X-Robots-Tag", "noindex, follow");
-      }
+      const extraHeaders = !isIndexable ? { "X-Robots-Tag": "noindex, follow" } : undefined;
 
       const parentGroup = parentGroupForCategory(catDef);
       const breadcrumbItems = [
@@ -1016,7 +1111,7 @@ export async function renderSsrPage(
           },
         },
       });
-      res.type("text/html").send(html);
+      sendRendered(html, 200, extraHeaders);
       return;
     }
 
@@ -1028,7 +1123,6 @@ export async function renderSsrPage(
         page: 1,
         limit: q ? 100 : 24,
       });
-      res.setHeader("X-Robots-Tag", "noindex, follow");
       const mainHtml = `
         <section>
           <h1 class="font-display text-4xl">${q ? `Search Results for "${escapeHtml(q)}"` : "Search Buying Guides"}</h1>
@@ -1060,7 +1154,7 @@ export async function renderSsrPage(
           },
         },
       });
-      res.type("text/html").send(html);
+      sendRendered(html, 200, { "X-Robots-Tag": "noindex, follow" });
       return;
     }
 
@@ -1107,7 +1201,7 @@ export async function renderSsrPage(
         bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
         initialData: { settings: serializedSettings, activeCategories },
       });
-      res.type("text/html").send(html);
+      sendRendered(html, 200);
       return;
     }
 
@@ -1162,7 +1256,7 @@ export async function renderSsrPage(
         bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
         initialData: { settings: serializedSettings, activeCategories },
       });
-      res.type("text/html").send(html);
+      sendRendered(html, 200);
       return;
     }
 
@@ -1176,8 +1270,13 @@ export async function renderSsrPage(
       robots: "noindex, follow",
       bodyHtml: `<main class="mx-auto max-w-4xl px-4 py-16"><h1>Celebrations Stuff</h1><p>Loading editorial content…</p></main>`,
     });
-    res.status(503).type("text/html").send(html);
+    sendRendered(html, 503);
   }
+}
+
+async function getCachedSettings(db: Db) {
+  const { getOrComputeApi } = await import("./cache.js");
+  return getOrComputeApi("ssr:settings", () => fetchSettingsOrDefault(db));
 }
 
 function renderNotFound(

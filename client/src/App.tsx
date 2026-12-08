@@ -1,8 +1,7 @@
-import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type AnchorHTMLAttributes } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, ApiError, type ApiResponse, type Article, type ArticleSummary, type FeaturedProduct, type HomeDataResponse } from "./api";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api, type ApiResponse, type Article, type ArticleSummary, type FeaturedProduct, type HomeDataResponse } from "./api";
 import {
-  articleJsonLd,
   breadcrumbJsonLd,
   clearAllJsonLd,
   collectionJsonLd,
@@ -16,26 +15,54 @@ import {
   PRIMARY_TAXONOMY,
   articleHref,
   categoryHref,
-  findCategoryBySlugOrName,
-  parentGroupForCategory,
-  slugifyCategory,
   type CategoryDef,
 } from "./taxonomy";
-import { articleReadTime, formatDate, parseArticleSections, readTime, responsiveImageProps, slugToTitleFallback, withTag, type FaqItem } from "./utils";
+import { articleReadTime, formatDate } from "./utils";
 import logoUrl from "./assets/logo.png";
+import {
+  AdSlot,
+  AffiliateButton,
+  AppLink,
+  ArticleCard,
+  CoverImage,
+  ProductImage,
+} from "./components/SharedUi";
+import type { StaticPageKey } from "./views/InfoPages";
+
+function lazyWithPreload<T extends ComponentType<any>>(loader: () => Promise<{ default: T }>) {
+  let Loaded: T | null = null;
+  let promise: Promise<{ default: T }> | null = null;
+  const load = () => {
+    if (!promise) {
+      promise = loader().then((mod) => {
+        Loaded = mod.default;
+        return mod;
+      });
+    }
+    return promise;
+  };
+  const LazyComp = lazy(load);
+  const Wrapper = (props: ComponentProps<T>) => (Loaded ? <Loaded {...props} /> : <LazyComp {...props} />);
+  return Object.assign(Wrapper, { preload: load });
+}
 
 const AdminPanel = lazy(() => import("./AdminPanel"));
+const ArticleView = lazyWithPreload(() => import("./views/ArticleView"));
+const SearchView = lazyWithPreload(() => import("./views/SearchView"));
+const BlogArchiveView = lazyWithPreload(() =>
+  import("./views/ArchiveViews").then((m) => ({ default: m.BlogArchiveView })),
+);
+const CategoryView = lazyWithPreload(() =>
+  import("./views/ArchiveViews").then((m) => ({ default: m.CategoryView })),
+);
+const ContactView = lazyWithPreload(() => import("./views/InfoPages").then((m) => ({ default: m.ContactView })));
+const StaticPageView = lazyWithPreload(() =>
+  import("./views/InfoPages").then((m) => ({ default: m.StaticPageView })),
+);
+const NotFoundView = lazyWithPreload(() => import("./views/InfoPages").then((m) => ({ default: m.NotFoundView })));
 
 type Product = ApiResponse<typeof api, "getArticle">["products"][number];
 type Settings = ApiResponse<typeof api, "getSettings">["settings"];
-
-type StaticPageKey =
-  | "about"
-  | "contact"
-  | "affiliate-disclosure"
-  | "privacy-policy"
-  | "terms-and-conditions"
-  | "disclaimer";
 
 type RouteState =
   | { kind: "home" }
@@ -47,15 +74,13 @@ type RouteState =
   | { kind: "admin"; mode: "login" | "dashboard" }
   | { kind: "not-found" };
 
-const STATIC_PAGES: Record<
+const STATIC_PAGE_SEO: Record<
   Exclude<StaticPageKey, "contact">,
   {
     title: string;
     metaTitle: string;
     description: string;
     schemaType: "AboutPage" | "WebPage";
-    intro: string;
-    sections: { heading: string; body: string[] }[];
   }
 > = {
   about: {
@@ -64,24 +89,6 @@ const STATIC_PAGES: Record<
     description:
       "Learn how Celebrations Stuff researches gift guides, kitchen upgrades, home essentials, and Amazon product recommendations.",
     schemaType: "AboutPage",
-    intro:
-      "Celebrations Stuff is an independent editorial product discovery and gift-guide publication helping readers choose practical, lasting items for everyday living and meaningful celebrations.",
-    sections: [
-      {
-        heading: "Our Editorial Focus",
-        body: [
-          "We publish straightforward buying guides and curated shopping roundups across Home & Living, Gift Guides, Fashion, Beauty, Lifestyle, and Seasonal Finds.",
-          "Rather than padding guides with filler, every article highlights clear buying criteria—materials, sizing, ease of maintenance, and who each option suits best—before linking directly to live Amazon listings.",
-        ],
-      },
-      {
-        heading: "How We Select Recommendations",
-        body: [
-          "Recommendations are selected based on practical utility, verified product specifications, feature-to-price value, and consistent customer feedback signals.",
-          "Celebrations Stuff is reader-supported through the Amazon Services LLC Associates Program. When you follow a product link and make a qualifying purchase, we may earn a commission at no additional cost to you.",
-        ],
-      },
-    ],
   },
   "affiliate-disclosure": {
     title: "Affiliate Disclosure",
@@ -89,30 +96,6 @@ const STATIC_PAGES: Record<
     description:
       "Full disclosure of how Celebrations Stuff participates in the Amazon Services LLC Associates Program and displays advertisements.",
     schemaType: "WebPage",
-    intro:
-      "Transparency is central to our editorial work. This disclosure explains how Celebrations Stuff is funded and how affiliate links work across the site.",
-    sections: [
-      {
-        heading: "Amazon Associates Program Participation",
-        body: [
-          "Celebrations Stuff is a participant in the Amazon Services LLC Associates Program, an affiliate advertising program designed to provide a means for sites to earn advertising fees by advertising and linking to Amazon.com.",
-          "As an Amazon Associate, Celebrations Stuff earns from qualifying purchases. Product buttons labeled Buy Now include our affiliate tracking tag and take you to Amazon at the exact same price you would pay directly.",
-        ],
-      },
-      {
-        heading: "Editorial Independence & Pricing",
-        body: [
-          "Commission potential does not dictate editorial placement or buying advice. We link to current Amazon pages so readers can verify live prices, shipping options, and stock availability prior to checkout.",
-          "Product prices and availability are accurate as of the date/time indicated on the Amazon listing and are subject to change without notice.",
-        ],
-      },
-      {
-        heading: "Display Advertising",
-        body: [
-          "Celebrations Stuff may also display advertising provided by Google AdSense or third-party ad networks. Advertisers do not influence our product roundups or editorial content.",
-        ],
-      },
-    ],
   },
   "privacy-policy": {
     title: "Privacy Policy",
@@ -120,30 +103,6 @@ const STATIC_PAGES: Record<
     description:
       "How Celebrations Stuff handles anonymous usage metrics, contact form submissions, cookies, and third-party affiliate or ad links.",
     schemaType: "WebPage",
-    intro:
-      "This Privacy Policy describes what information Celebrations Stuff collects when you browse our articles or contact our editorial team.",
-    sections: [
-      {
-        heading: "Information Collected",
-        body: [
-          "Browsing: Public readers do not need an account to read Celebrations Stuff. Standard server logs and basic aggregate page-view counts may be recorded to maintain site reliability and understand popular topics.",
-          "Contact Form: When you submit a message via the Contact Us page, we store your name, email address, and message solely to read and respond to your inquiry.",
-        ],
-      },
-      {
-        heading: "Cookies, Advertising & Outbound Affiliate Links",
-        body: [
-          "Third-party advertising partners such as Google AdSense may use cookies to display relevant advertisements. You can manage personalized ad preferences through Google Ads Settings or your browser controls.",
-          "Outbound product links redirect to Amazon.com. Once you navigate to Amazon, Amazon's own privacy notice and cookie practices apply.",
-        ],
-      },
-      {
-        heading: "Data Requests",
-        body: [
-          "You may request deletion of a prior contact message at any time by reaching out via our Contact page.",
-        ],
-      },
-    ],
   },
   "terms-and-conditions": {
     title: "Terms & Conditions",
@@ -151,61 +110,26 @@ const STATIC_PAGES: Record<
     description:
       "Terms governing the use of Celebrations Stuff editorial content, outbound Amazon links, and intellectual property.",
     schemaType: "WebPage",
-    intro: "By accessing or reading Celebrations Stuff, you agree to the following terms and conditions.",
-    sections: [
-      {
-        heading: "Informational Purpose",
-        body: [
-          "All articles, buying guides, and product comparisons on Celebrations Stuff are provided for general informational purposes. Product specifications, pricing, and availability on Amazon change frequently; the live Amazon listing controls at purchase.",
-          "Content on this website does not constitute medical, legal, financial, or safety certification advice.",
-        ],
-      },
-      {
-        heading: "Affiliate Relationships",
-        body: [
-          "Outbound product links are affiliate links under the Amazon Associates Program. Qualifying purchases may earn a commission for Celebrations Stuff at no extra cost to you.",
-        ],
-      },
-      {
-        heading: "Intellectual Property",
-        body: [
-          "Original articles, site copy, and branding belong to Celebrations Stuff. Product trademarks, brand names, and third-party imagery remain the property of their respective owners.",
-        ],
-      },
-    ],
   },
   disclaimer: {
     title: "Disclaimer",
     metaTitle: "Disclaimer",
     description: "Editorial, pricing, product safety, and affiliate disclaimers for Celebrations Stuff.",
     schemaType: "WebPage",
-    intro:
-      "Please review the following disclaimers regarding product pricing, availability, and informational content published on Celebrations Stuff.",
-    sections: [
-      {
-        heading: "Pricing & Availability Accuracy",
-        body: [
-          "Any listed prices referenced in guides are illustrative snapshots only. Because Amazon prices, promotions, and inventory change continuously, always verify the current price, seller details, and return policy on Amazon before purchasing.",
-        ],
-      },
-      {
-        heading: "No Professional or Manufacturer Warranty",
-        body: [
-          "Celebrations Stuff does not manufacture, warehouse, ship, or warrant any products featured in our guides. Product warranties, customer support, and fulfillment are handled by Amazon or the respective brand/manufacturer.",
-        ],
-      },
-      {
-        heading: "Affiliate Compensation",
-        body: [
-          "Celebrations Stuff participates in the Amazon Services LLC Associates Program. See our Affiliate Disclosure for complete details.",
-        ],
-      },
-    ],
   },
 };
 
-const BLOG_PAGE_SIZE = 12;
-const CATEGORY_PAGE_SIZE = 20;
+export async function preloadInitialRoute(): Promise<void> {
+  const initial = parseLocation();
+  if (initial.kind === "blog") await BlogArchiveView.preload();
+  else if (initial.kind === "category") await CategoryView.preload();
+  else if (initial.kind === "article") await ArticleView.preload();
+  else if (initial.kind === "search") await SearchView.preload();
+  else if (initial.kind === "page") {
+    if (initial.page === "contact") await ContactView.preload();
+    else await StaticPageView.preload();
+  } else if (initial.kind === "not-found") await NotFoundView.preload();
+}
 
 function parseLocation(): RouteState {
   const path = window.location.pathname;
@@ -259,711 +183,6 @@ function parseLocation(): RouteState {
     return { kind: "page", page: cleanStatic };
   }
   return { kind: "not-found" };
-}
-
-function pageNumbers(current: number, total: number): (number | "ellipsis")[] {
-  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
-  const pages = new Set<number>([1, 2, total - 1, total, current - 1, current, current + 1]);
-  const sorted = [...pages].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
-  const out: (number | "ellipsis")[] = [];
-  let prev = 0;
-  for (const p of sorted) {
-    if (prev && p - prev > 1) out.push("ellipsis");
-    out.push(p);
-    prev = p;
-  }
-  return out;
-}
-
-function TextWithInternalLinks({
-  text,
-  articlesMap,
-  onNavigate,
-}: {
-  text: string;
-  articlesMap: Map<string, ArticleSummary>;
-  onNavigate: (href: string) => void;
-}) {
-  const regex = /https?:\/\/(?:www\.)?celebrationsstuff\.com\/blog\/([a-z0-9-]+)\/?/gi;
-  if (!regex.test(text)) {
-    return <>{text}</>;
-  }
-  regex.lastIndex = 0;
-
-  const parts: (string | { slug: string; target?: ArticleSummary })[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
-    }
-    const slug = match[1]!.toLowerCase();
-    parts.push({ slug, target: articlesMap.get(slug) });
-    lastIndex = regex.lastIndex;
-  }
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-
-  return (
-    <>
-      {parts.map((p, idx) => {
-        if (typeof p === "string") return <Fragment key={idx}>{p}</Fragment>;
-        const title = p.target ? p.target.title : slugToTitleFallback(p.slug);
-        return (
-          <AppLink
-            key={idx}
-            href={`/blog/${encodeURIComponent(p.slug)}/`}
-            onNavigate={onNavigate}
-            className="font-bold text-[var(--accent)] hover:underline"
-          >
-            {title}
-          </AppLink>
-        );
-      })}
-    </>
-  );
-}
-
-function FaqAccordionItem({ item }: { item: FaqItem }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <details
-      open={open}
-      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
-      className="faq-item group overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] transition hover:border-[var(--border-strong)]"
-    >
-      <summary
-        aria-expanded={open}
-        className="flex cursor-pointer list-none items-center justify-between gap-4 p-4 font-display text-lg font-bold text-[var(--text)] select-none transition hover:text-[var(--accent)] sm:p-5"
-      >
-        <span className="leading-snug">{item.question}</span>
-        <span
-          className={`faq-icon flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-base font-bold transition-all ${
-            open
-              ? "bg-[var(--accent-tint)] text-[var(--accent)]"
-              : "bg-[var(--surface-alt)] text-[var(--text-muted)] group-hover:text-[var(--accent)]"
-          }`}
-          aria-hidden="true"
-        >
-          {open ? "−" : "+"}
-        </span>
-      </summary>
-      <div className="border-t border-[var(--border)] px-4 py-4 text-base leading-relaxed text-[var(--text-muted)] sm:px-5">
-        {item.answer.split(/\n\s*\n/).map((para, i) => (
-          <p key={i} className="mb-2 last:mb-0">
-            {para.trim()}
-          </p>
-        ))}
-      </div>
-    </details>
-  );
-}
-
-function FaqAccordion({ items }: { items: FaqItem[] }) {
-  if (!items || items.length === 0) return null;
-  return (
-    <div className="faq-accordion-group not-prose my-6 space-y-3">
-      {items.map((item, idx) => (
-        <FaqAccordionItem key={idx} item={item} />
-      ))}
-    </div>
-  );
-}
-
-function RelatedGuidesGrid({
-  slugs,
-  articlesMap,
-  onNavigate,
-}: {
-  slugs: string[];
-  articlesMap: Map<string, ArticleSummary>;
-  onNavigate: (href: string) => void;
-}) {
-  if (!slugs || slugs.length === 0) return null;
-  return (
-    <div className="not-prose my-6 grid gap-4 sm:grid-cols-2">
-      {slugs.map((slug) => {
-        const target = articlesMap.get(slug);
-        const title = target ? target.title : slugToTitleFallback(slug);
-        const category = target ? target.category : "Buying Guide";
-        const href = articleHref(slug);
-        return (
-          <AppLink
-            key={slug}
-            href={href}
-            onNavigate={onNavigate}
-            className="group flex items-center gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-sm transition hover:border-[var(--border-strong)] hover:shadow-md"
-          >
-            {target ? (
-              <div className="relative aspect-[16/10] w-24 shrink-0 overflow-hidden rounded bg-[var(--surface-alt)]">
-                <CoverImage article={target} className="h-full w-full object-cover" width={200} height={125} />
-              </div>
-            ) : null}
-            <div className="min-w-0">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent-soft)]">
-                {category}
-              </span>
-              <h4 className="font-display text-base font-bold text-[var(--text)] group-hover:text-[var(--accent)] line-clamp-2">
-                {title}
-              </h4>
-            </div>
-          </AppLink>
-        );
-      })}
-    </div>
-  );
-}
-
-function ArticleContentWithInlineProducts({
-  article,
-  products,
-  settings,
-  allArticles = [],
-  onNavigate,
-}: {
-  article: Article;
-  products: Product[];
-  settings: Settings;
-  allArticles?: ArticleSummary[];
-  onNavigate: (href: string) => void;
-}) {
-  const { sections, unassigned } = useMemo(
-    () => parseArticleSections(article.content, article.title, products),
-    [article.content, article.title, products],
-  );
-
-  const articlesMap = useMemo(() => new Map(allArticles.map((a) => [a.slug, a])), [allArticles]);
-  const adInsertionIndex = Math.min(3, Math.max(1, Math.floor(sections.length / 2)));
-
-  return (
-    <div className="article-body mt-7 text-[17px]">
-      {sections.map((sec, secIdx) => (
-        <Fragment key={secIdx}>
-          {sec.heading && <h2>{sec.heading.replace(/^##\s*/, "")}</h2>}
-
-          {sec.isFaq && sec.faqItems && sec.faqItems.length > 0 ? (
-            <FaqAccordion items={sec.faqItems} />
-          ) : sec.isRelated && sec.relatedSlugs && sec.relatedSlugs.length > 0 ? (
-            <RelatedGuidesGrid slugs={sec.relatedSlugs} articlesMap={articlesMap} onNavigate={onNavigate} />
-          ) : (
-            sec.blocks.map((block, bIdx) => {
-              if (block.startsWith("### ")) {
-                return <h3 key={bIdx}>{block.slice(4)}</h3>;
-              }
-              const lines = block
-                .split("\n")
-                .map((l) => l.trim())
-                .filter(Boolean);
-              if (lines.length > 0 && lines.every((l) => l.startsWith("- "))) {
-                return (
-                  <ul key={bIdx}>
-                    {lines.map((l, j) => (
-                      <li key={j}>
-                        <TextWithInternalLinks text={l.slice(2)} articlesMap={articlesMap} onNavigate={onNavigate} />
-                      </li>
-                    ))}
-                  </ul>
-                );
-              }
-              if (/^Price:\s*/i.test(block)) {
-                return (
-                  <p key={bIdx} className="text-sm font-medium text-[var(--text-muted)]">
-                    {block}
-                  </p>
-                );
-              }
-              return (
-                <p key={bIdx}>
-                  <TextWithInternalLinks text={block} articlesMap={articlesMap} onNavigate={onNavigate} />
-                </p>
-              );
-            })
-          )}
-
-          {sec.product && (
-            <InlineProductCard
-              product={sec.product}
-              tag={settings.amazonTag}
-              rank={sec.rank}
-              eager={sec.rank ? sec.rank <= 2 : false}
-            />
-          )}
-
-          {secIdx === adInsertionIndex && settings.adsEnabled && settings.inArticleAdCode && (
-            <div className="not-prose my-8">
-              <AdSlot
-                code={settings.inArticleAdCode}
-                enabled={settings.adsEnabled}
-                label="In-article advertisement"
-              />
-            </div>
-          )}
-        </Fragment>
-      ))}
-
-      {unassigned.length > 0 && (
-        <section aria-labelledby="additional-picks-heading" className="not-prose mt-10">
-          <h2
-            id="additional-picks-heading"
-            className="font-display border-b border-[var(--border-strong)] pb-3 text-2xl sm:text-3xl"
-          >
-            More Recommended Picks ({unassigned.length})
-          </h2>
-          <div className="mt-6 flex flex-col gap-6">
-            {unassigned.map((p, i) => (
-              <InlineProductCard
-                key={p.id}
-                product={p}
-                tag={settings.amazonTag}
-                rank={products.length - unassigned.length + i + 1}
-              />
-            ))}
-          </div>
-        </section>
-      )}
-
-      <p className="mt-8 text-xs leading-relaxed text-[var(--text-muted)]">
-        {settings.disclosure}{" "}
-        <AppLink href="/disclaimer/" onNavigate={onNavigate} className="underline underline-offset-2">
-          Pricing &amp; product disclaimer
-        </AppLink>
-      </p>
-    </div>
-  );
-}
-
-function scrollToId(id: string) {
-  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-/* ---------------- navigation & shared UI ---------------- */
-
-function AppLink({
-  href,
-  onNavigate,
-  onClick,
-  children,
-  ...rest
-}: AnchorHTMLAttributes<HTMLAnchorElement> & {
-  href: string;
-  onNavigate: (href: string) => void;
-}) {
-  return (
-    <a
-      href={href}
-      onClick={(e) => {
-        onClick?.(e);
-        if (
-          !e.defaultPrevented &&
-          !e.metaKey &&
-          !e.ctrlKey &&
-          !e.shiftKey &&
-          !e.altKey &&
-          e.button === 0 &&
-          (!rest.target || rest.target === "_self")
-        ) {
-          e.preventDefault();
-          onNavigate(href);
-        }
-      }}
-      {...rest}
-    >
-      {children}
-    </a>
-  );
-}
-
-function AdSlot({ code, enabled, label }: { code: string; enabled: boolean; label: string }) {
-  if (!enabled || !code.trim()) return null;
-  return (
-    <div
-      className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]"
-      aria-label={label}
-      dangerouslySetInnerHTML={{ __html: code }}
-    />
-  );
-}
-
-function AffiliateButton({
-  url,
-  tag,
-  label = "Buy Now",
-  className = "",
-}: {
-  url: string;
-  tag: string;
-  label?: string;
-  className?: string;
-}) {
-  const href = withTag(url, tag);
-  if (!href) return null;
-  return (
-    <a
-      href={href}
-      target="_blank"
-      rel="sponsored noopener noreferrer"
-      className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-[var(--accent-dark)] ${className}`}
-    >
-      {label} <span aria-hidden="true">→</span>
-    </a>
-  );
-}
-
-function CoverImage({
-  article,
-  className,
-  eager,
-  width = 1200,
-  height = 750,
-  sizes = "(max-width: 768px) 100vw, 400px",
-}: {
-  article: ArticleSummary;
-  className?: string;
-  eager?: boolean;
-  width?: number;
-  height?: number;
-  sizes?: string;
-}) {
-  const [broken, setBroken] = useState(false);
-  if (!article.coverImageUrl || broken) {
-    return (
-      <div
-        className={`flex items-center justify-center overflow-hidden bg-[var(--surface-alt)] ${className ?? ""}`}
-        aria-hidden="true"
-      >
-        <span className="font-display line-clamp-2 px-4 text-center text-lg text-[var(--text-muted)]">
-          {article.category}
-        </span>
-      </div>
-    );
-  }
-  const imgProps = responsiveImageProps(article.coverImageUrl, sizes);
-  return (
-    <img
-      {...imgProps}
-      alt={article.title}
-      width={width}
-      height={height}
-      loading={eager ? "eager" : "lazy"}
-      decoding="async"
-      fetchPriority={eager ? "high" : undefined}
-      onError={() => setBroken(true)}
-      className={`object-cover ${className ?? ""}`}
-    />
-  );
-}
-
-function ProductImage({
-  product,
-  className,
-  eager = false,
-}: {
-  product: Pick<Product, "imageUrl" | "title">;
-  className?: string;
-  eager?: boolean;
-}) {
-  const [broken, setBroken] = useState(false);
-  if (!product.imageUrl || broken) {
-    return (
-      <div
-        className={`flex w-full items-center justify-center bg-[var(--surface-alt)] text-sm font-medium text-[var(--text-muted)] ${className ? className : "aspect-[4/3]"}`}
-        aria-hidden="true"
-      >
-        Product Photo
-      </div>
-    );
-  }
-  const imgProps = responsiveImageProps(product.imageUrl, "(max-width: 640px) 90vw, 360px");
-  return (
-    <img
-      {...imgProps}
-      alt={product.title}
-      width={400}
-      height={300}
-      loading={eager ? "eager" : "lazy"}
-      decoding="async"
-      onError={() => setBroken(true)}
-      className={`object-contain object-center ${className ?? ""}`}
-    />
-  );
-}
-
-function InlineProductCard({
-  product,
-  tag,
-  rank,
-  eager = false,
-}: {
-  product: Product;
-  tag: string;
-  rank?: number;
-  eager?: boolean;
-}) {
-  return (
-    <aside
-      aria-label={`Product details: ${product.title}`}
-      className="not-prose my-7 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-elevated)]"
-    >
-      <div className="flex flex-col sm:flex-row">
-        {/* Consistent 4:3 image container with object-fit: contain on a clean light background */}
-        <div className="relative flex aspect-[4/3] w-full items-center justify-center bg-white p-3 sm:w-2/5 sm:shrink-0 sm:border-r sm:border-[var(--border)]">
-          <ProductImage
-            product={product}
-            eager={eager}
-            className="h-full w-full object-contain"
-          />
-          {(typeof rank === "number" || product.badge) && (
-            <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap gap-1.5">
-              {typeof rank === "number" && (
-                <span className="rounded-full bg-[var(--surface)]/95 px-2.5 py-1 text-[11px] font-bold text-[var(--text)] shadow-sm ring-1 ring-[var(--border)]">
-                  #{rank}
-                </span>
-              )}
-              {product.badge && (
-                <span className="rounded-full bg-[var(--gold-bg)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold-text)] shadow-sm ring-1 ring-amber-200">
-                  {product.badge}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Product details and prominent Buy Now button */}
-        <div className="flex flex-1 flex-col justify-between p-5 sm:p-6">
-          <div>
-            <h3 className="font-display text-lg font-bold leading-snug text-[var(--text)] sm:text-xl">
-              {product.title}
-            </h3>
-            {product.shortNote && (
-              <p className="mt-2 text-sm leading-relaxed text-[var(--text-muted)]">{product.shortNote}</p>
-            )}
-          </div>
-
-          <div className="mt-5 border-t border-[var(--border)] pt-4">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                {product.price ? (
-                  <p className="text-xs text-[var(--text-muted)]">
-                    Listed price: <strong className="text-base font-bold text-[var(--text)]">{product.price}</strong>{" "}
-                    <span className="text-[11px]">(subject to change)</span>
-                  </p>
-                ) : (
-                  <p className="text-xs font-medium text-[var(--text-muted)]">Check live price on Amazon</p>
-                )}
-              </div>
-              <div>
-                <AffiliateButton
-                  url={product.amazonUrl}
-                  tag={tag}
-                  label="Buy Now"
-                  className="w-full sm:w-auto"
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </aside>
-  );
-}
-
-function ArticleCard({ article, onNavigate }: { article: ArticleSummary; onNavigate: (href: string) => void }) {
-  const href = articleHref(article.slug);
-  const catLink = categoryHref(article.category);
-  return (
-    <article className="group flex flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-elevated)]">
-      <AppLink
-        href={href}
-        onNavigate={onNavigate}
-        aria-label={article.title}
-        className="block overflow-hidden bg-[var(--surface-alt)]"
-      >
-        <CoverImage
-          article={article}
-          className="aspect-[16/10] w-full transition duration-300 group-hover:scale-[1.02]"
-          width={800}
-          height={500}
-        />
-      </AppLink>
-      <div className="flex flex-1 flex-col p-5">
-        <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold uppercase tracking-[0.12em]">
-          <AppLink
-            href={catLink}
-            onNavigate={onNavigate}
-            className="text-[var(--accent-soft)] hover:underline"
-          >
-            {article.category}
-          </AppLink>
-          <span className="text-[var(--text-muted)]" aria-hidden="true">
-            ·
-          </span>
-          <time dateTime={article.createdAt} className="text-[var(--text-muted)]">
-            {formatDate(article.createdAt)}
-          </time>
-        </div>
-        <h3 className="mt-2 font-display text-xl leading-snug text-[var(--text)]">
-          <AppLink href={href} onNavigate={onNavigate} className="hover:text-[var(--accent)]">
-            {article.title}
-          </AppLink>
-        </h3>
-        {article.excerpt && (
-          <p className="mt-2 line-clamp-3 text-sm leading-relaxed text-[var(--text-muted)]">{article.excerpt}</p>
-        )}
-        <div className="mt-auto flex items-center justify-between gap-3 pt-4 text-xs text-[var(--text-muted)]">
-          <span>
-            {articleReadTime(article)} min read
-            {article.productCount > 0
-              ? ` · ${article.productCount} pick${article.productCount === 1 ? "" : "s"}`
-              : ""}
-          </span>
-          <AppLink
-            href={href}
-            onNavigate={onNavigate}
-            className="font-bold text-[var(--accent-soft)] hover:underline"
-          >
-            Read guide →
-          </AppLink>
-        </div>
-      </div>
-    </article>
-  );
-}
-
-function SidebarArticleRow({ article, onNavigate }: { article: ArticleSummary; onNavigate: (href: string) => void }) {
-  const href = articleHref(article.slug);
-  return (
-    <AppLink href={href} onNavigate={onNavigate} className="group flex items-start gap-3 py-3">
-      <CoverImage
-        article={article}
-        className="h-14 w-14 shrink-0 rounded-lg border border-[var(--border)]"
-        width={112}
-        height={112}
-        sizes="56px"
-      />
-      <span className="min-w-0">
-        <span className="block truncate text-[11px] font-bold uppercase tracking-[0.12em] text-[var(--accent-soft)]">
-          {article.category}
-        </span>
-        <span className="mt-0.5 block font-display text-[15px] leading-snug text-[var(--text)] group-hover:text-[var(--accent)]">
-          {article.title}
-        </span>
-        <span className="mt-0.5 block text-xs text-[var(--text-muted)]">{formatDate(article.createdAt)}</span>
-      </span>
-    </AppLink>
-  );
-}
-
-function Pagination({
-  page,
-  totalPages,
-  onChange,
-  buildHref,
-  onNavigate,
-  label,
-}: {
-  page: number;
-  totalPages: number;
-  onChange: (page: number) => void;
-  buildHref?: (page: number) => string;
-  onNavigate?: (href: string) => void;
-  label: string;
-}) {
-  if (totalPages <= 1) return null;
-  const btnCls =
-    "inline-flex min-h-[40px] min-w-[44px] items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-semibold text-[var(--text)] transition hover:border-[var(--accent)] disabled:opacity-40";
-  const renderControl = (targetPage: number, content: string, isCurrent = false, rel?: string) => {
-    const cls = isCurrent
-      ? "inline-flex min-h-[40px] min-w-[44px] items-center justify-center rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white"
-      : btnCls;
-    if (buildHref && onNavigate) {
-      return (
-        <AppLink
-          key={`p-${targetPage}-${content}`}
-          href={buildHref(targetPage)}
-          rel={rel}
-          onNavigate={onNavigate}
-          aria-current={isCurrent ? "page" : undefined}
-          aria-label={`Page ${targetPage}`}
-          className={cls}
-        >
-          {content}
-        </AppLink>
-      );
-    }
-    return (
-      <button
-        key={`p-${targetPage}-${content}`}
-        type="button"
-        onClick={() => onChange(targetPage)}
-        aria-current={isCurrent ? "page" : undefined}
-        aria-label={`Page ${targetPage}`}
-        className={cls}
-      >
-        {content}
-      </button>
-    );
-  };
-  return (
-    <nav className="mt-8 flex flex-wrap items-center justify-center gap-2" aria-label={label}>
-      {page > 1 ? (
-        renderControl(page - 1, "← Prev", false, "prev")
-      ) : (
-        <button type="button" disabled className={btnCls}>
-          ← Prev
-        </button>
-      )}
-      {pageNumbers(page, totalPages).map((p, i) =>
-        p === "ellipsis" ? (
-          <span key={`e-${i}`} className="px-1 text-[var(--text-muted)]" aria-hidden="true">
-            …
-          </span>
-        ) : (
-          renderControl(p, String(p), p === page)
-        ),
-      )}
-      {page < totalPages ? (
-        renderControl(page + 1, "Next →", false, "next")
-      ) : (
-        <button type="button" disabled className={btnCls}>
-          Next →
-        </button>
-      )}
-      <span className="w-full text-center text-xs text-[var(--text-muted)] sm:w-auto sm:text-left">
-        Page {page} of {totalPages}
-      </span>
-    </nav>
-  );
-}
-
-function Breadcrumbs({
-  items,
-  onNavigate,
-}: {
-  items: { label: string; href?: string }[];
-  onNavigate: (href: string) => void;
-}) {
-  return (
-    <nav aria-label="Breadcrumb" className="text-xs font-medium text-[var(--text-muted)]">
-      <ol className="flex flex-wrap items-center gap-1.5">
-        {items.map((item, idx) => (
-          <li key={`${item.label}-${idx}`} className="flex items-center gap-1.5">
-            {idx > 0 && <span aria-hidden="true">/</span>}
-            {item.href ? (
-              <AppLink href={item.href} onNavigate={onNavigate} className="hover:text-[var(--accent)] hover:underline">
-                {item.label}
-              </AppLink>
-            ) : (
-              <span aria-current="page" className="font-semibold text-[var(--text)]">
-                {item.label}
-              </span>
-            )}
-          </li>
-        ))}
-      </ol>
-    </nav>
-  );
 }
 
 /* ---------------- header & footer (public — ZERO admin links) ---------------- */
@@ -2162,910 +1381,6 @@ function HomeView({
   );
 }
 
-function buildBlogHref(page: number, category: string): string {
-  const params = new URLSearchParams();
-  if (category && category !== "all") params.set("category", category);
-  if (page > 1) params.set("page", String(page));
-  const qs = params.toString();
-  return qs ? `/blog/?${qs}` : "/blog/";
-}
-
-function BlogArchiveView({
-  settings,
-  page,
-  selectedCat,
-  ssrCategories,
-  ssrArchive,
-  onCategoriesLoaded,
-  onNavigate,
-}: {
-  settings: Settings;
-  page: number;
-  selectedCat: string;
-  ssrCategories: string[];
-  ssrArchive?: SsrInitialData["archivePage"];
-  onCategoriesLoaded: (cats: string[]) => void;
-  onNavigate: (href: string) => void;
-}) {
-  const matchedSsr =
-    ssrArchive && ssrArchive.page === page && ssrArchive.category === selectedCat ? ssrArchive : undefined;
-
-  const query = useQuery({
-    queryKey: ["public-articles", "archive", page, selectedCat],
-    queryFn: () =>
-      api.listPublicArticles({
-        page,
-        limit: BLOG_PAGE_SIZE,
-        ...(selectedCat !== "all" ? { category: selectedCat } : {}),
-      }),
-    initialData: matchedSsr
-      ? {
-          articles: matchedSsr.articles,
-          categories: ssrCategories,
-          popular: [],
-          total: matchedSsr.total,
-          totalAll: matchedSsr.totalAll,
-          page: matchedSsr.page,
-          totalPages: matchedSsr.totalPages,
-        }
-      : undefined,
-    initialDataUpdatedAt: matchedSsr ? Date.now() : 0,
-  });
-
-  useEffect(() => {
-    if (query.data?.categories?.length) {
-      onCategoriesLoaded(query.data.categories);
-    }
-  }, [query.data?.categories, onCategoriesLoaded]);
-
-  const paged = query.data?.articles ?? [];
-  const activeCategories = query.data?.categories?.length ? query.data.categories : ssrCategories;
-  const totalPages = Math.max(1, query.data?.totalPages ?? 1);
-  const currentPage = Math.min(page, totalPages);
-  const totalAll = query.data?.totalAll ?? query.data?.total ?? paged.length;
-
-  return (
-    <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16 pt-8">
-      <Breadcrumbs items={[{ label: "Home", href: "/" }, { label: "Blog" }]} onNavigate={onNavigate} />
-
-      <header className="mt-4 border-b border-[var(--border)] pb-8">
-        <span className="kicker">Editorial Archive</span>
-        <h1 className="font-display mt-4 text-4xl leading-tight sm:text-5xl">All Buying Guides &amp; Articles</h1>
-        <p className="mt-3 max-w-2xl text-lg leading-relaxed text-[var(--text-muted)]">
-          Browse every published gift guide, kitchen comparison, and Amazon product roundup in one place.
-        </p>
-
-        {activeCategories.length > 0 && (
-          <div className="mt-6 flex flex-wrap gap-2" aria-label="Filter by category">
-            <AppLink
-              href="/blog/"
-              onNavigate={onNavigate}
-              className={`rounded-full px-4 py-2 text-sm font-semibold ${
-                selectedCat === "all"
-                  ? "bg-[var(--accent)] text-white"
-                  : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
-              }`}
-            >
-              All ({totalAll})
-            </AppLink>
-            {activeCategories.map((cat) => (
-              <AppLink
-                key={cat}
-                href={buildBlogHref(1, cat)}
-                onNavigate={onNavigate}
-                className={`rounded-full px-4 py-2 text-sm font-semibold ${
-                  selectedCat.toLowerCase() === cat.toLowerCase()
-                    ? "bg-[var(--accent)] text-white"
-                    : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
-                }`}
-              >
-                {cat}
-              </AppLink>
-            ))}
-          </div>
-        )}
-      </header>
-
-      <div className="mt-6">
-        <AdSlot code={settings.headerAdCode} enabled={settings.adsEnabled} label="Blog archive advertisement" />
-      </div>
-
-      {query.isPending && <p className="py-14 text-center text-[var(--text-muted)]">Loading articles…</p>}
-      {query.isError && (
-        <div className="py-14 text-center">
-          <p className="text-[var(--text-muted)]">Could not load articles.</p>
-          <button
-            type="button"
-            onClick={() => void query.refetch()}
-            className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-bold text-white"
-          >
-            Try again
-          </button>
-        </div>
-      )}
-
-      {!query.isPending && !query.isError && paged.length > 0 && (
-        <section className="mt-8" id="blog-grid" aria-label="Published articles">
-          <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-            {paged.map((a) => (
-              <ArticleCard key={a.id} article={a} onNavigate={onNavigate} />
-            ))}
-          </div>
-          <Pagination
-            page={currentPage}
-            totalPages={totalPages}
-            buildHref={(p) => buildBlogHref(p, selectedCat)}
-            onNavigate={onNavigate}
-            onChange={(p) => {
-              onNavigate(buildBlogHref(p, selectedCat));
-              scrollToId("blog-grid");
-            }}
-            label="Blog pagination"
-          />
-        </section>
-      )}
-    </main>
-  );
-}
-
-function CategoryView({
-  slug,
-  page,
-  settings,
-  ssrCategories,
-  ssrCategory,
-  onCategoriesLoaded,
-  onNavigate,
-}: {
-  slug: string;
-  page: number;
-  settings: Settings;
-  ssrCategories: string[];
-  ssrCategory?: SsrInitialData["categoryPage"];
-  onCategoriesLoaded: (cats: string[]) => void;
-  onNavigate: (href: string) => void;
-}) {
-  const matchedSsr = ssrCategory && ssrCategory.slug === slug && ssrCategory.page === page ? ssrCategory : undefined;
-
-  const query = useQuery({
-    queryKey: ["public-articles", "category", slug, page],
-    queryFn: () => api.listPublicArticles({ categorySlug: slug, page, limit: CATEGORY_PAGE_SIZE }),
-    initialData: matchedSsr
-      ? {
-          articles: matchedSsr.articles,
-          categories: ssrCategories,
-          popular: [],
-          total: matchedSsr.total,
-          page: matchedSsr.page,
-          totalPages: matchedSsr.totalPages,
-        }
-      : undefined,
-    initialDataUpdatedAt: matchedSsr ? Date.now() : 0,
-  });
-
-  useEffect(() => {
-    if (query.data?.categories?.length) {
-      onCategoriesLoaded(query.data.categories);
-    }
-  }, [query.data?.categories, onCategoriesLoaded]);
-
-  const activeCategories = query.data?.categories?.length ? query.data.categories : ssrCategories;
-  const paged = query.data?.articles ?? [];
-  const totalCount = query.data?.total ?? paged.length;
-  const totalPages = Math.max(1, query.data?.totalPages ?? 1);
-  const currentPage = Math.min(page, totalPages);
-  const loading = query.isPending;
-  const error = query.isError;
-
-  const catDef: CategoryDef | null = useMemo(() => {
-    if (matchedSsr?.catDef) return matchedSsr.catDef;
-    const found = findCategoryBySlugOrName(slug);
-    if (found) return found;
-    const matchedCat = activeCategories.find((c) => slugifyCategory(c) === slug);
-    if (matchedCat) {
-      return {
-        name: matchedCat,
-        slug: slugifyCategory(matchedCat),
-        blurb: `Curated guides and Amazon recommendations in ${matchedCat}.`,
-      };
-    }
-    return null;
-  }, [matchedSsr?.catDef, slug, activeCategories]);
-
-  const parentGroup = catDef ? parentGroupForCategory(catDef) : null;
-  const activeSubcategories = useMemo(() => {
-    if (!parentGroup) return [];
-    const activeLower = new Set(activeCategories.map((c) => c.trim().toLowerCase()));
-    return parentGroup.subcategories.filter((sub) => activeLower.has(sub.name.toLowerCase()));
-  }, [parentGroup, activeCategories]);
-
-  useEffect(() => {
-    if (loading || !catDef) return;
-    const base = window.location.origin;
-    const baseCanonical = `${base}/category/${catDef.slug}/`;
-    const canonical = currentPage > 1 ? `${baseCanonical}?page=${currentPage}` : baseCanonical;
-    const isIndexable = totalCount > 0;
-    setDocumentMeta({
-      title:
-        currentPage > 1
-          ? `${catDef.name} — Page ${currentPage} — Buying Guides & Finds`
-          : `${catDef.name} — Buying Guides & Finds`,
-      description: catDef.blurb,
-      robots: isIndexable ? "index, follow" : "noindex, follow",
-      canonical: isIndexable ? canonical : undefined,
-      ogType: "website",
-    });
-    setJsonLd("collection", collectionJsonLd(catDef.name, catDef.blurb, baseCanonical));
-    const crumbs = [
-      { name: "Home", url: `${base}/` },
-      ...(parentGroup && parentGroup.slug !== catDef.slug
-        ? [{ name: parentGroup.name, url: `${base}/category/${parentGroup.slug}/` }]
-        : []),
-      { name: catDef.name, url: baseCanonical },
-    ];
-    setJsonLd("breadcrumbs", breadcrumbJsonLd(crumbs));
-  }, [loading, catDef, parentGroup, totalCount, currentPage]);
-
-  if (loading && !catDef) {
-    return (
-      <main id="main-content" className="mx-auto max-w-6xl px-4 py-16 text-center text-[var(--text-muted)]">
-        Loading category…
-      </main>
-    );
-  }
-
-  if (!catDef) {
-    return <NotFoundView onNavigate={onNavigate} />;
-  }
-
-  const crumbItems = [
-    { label: "Home", href: "/" },
-    ...(parentGroup && parentGroup.slug !== catDef.slug
-      ? [{ label: parentGroup.name, href: `/category/${parentGroup.slug}/` }]
-      : []),
-    { label: catDef.name },
-  ];
-
-  const buildCategoryHref = (p: number) =>
-    p > 1 ? `/category/${catDef.slug}/?page=${p}` : `/category/${catDef.slug}/`;
-
-  return (
-    <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16 pt-8">
-      <Breadcrumbs items={crumbItems} onNavigate={onNavigate} />
-
-      <header className="mt-4 border-b border-[var(--border)] pb-8 text-center">
-        <span className="kicker">{parentGroup && parentGroup.slug !== catDef.slug ? parentGroup.name : "Category"}</span>
-        <h1 className="font-display mx-auto mt-4 max-w-2xl text-4xl leading-tight sm:text-5xl">{catDef.name}</h1>
-        <p className="mx-auto mt-3 max-w-2xl leading-relaxed text-[var(--text-muted)]">{catDef.blurb}</p>
-
-        {parentGroup && activeSubcategories.length > 0 && (
-          <nav className="mt-6 flex flex-wrap justify-center gap-2" aria-label="Active subcategories">
-            <AppLink
-              href={`/category/${parentGroup.slug}/`}
-              onNavigate={onNavigate}
-              className={`rounded-full px-4 py-2 text-sm font-semibold ${
-                catDef.slug === parentGroup.slug
-                  ? "bg-[var(--accent)] text-white"
-                  : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
-              }`}
-            >
-              All {parentGroup.name}
-            </AppLink>
-            {activeSubcategories.map((sub) => (
-              <AppLink
-                key={sub.slug}
-                href={`/category/${sub.slug}/`}
-                onNavigate={onNavigate}
-                className={`rounded-full px-4 py-2 text-sm font-semibold ${
-                  catDef.slug === sub.slug
-                    ? "bg-[var(--accent)] text-white"
-                    : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
-                }`}
-              >
-                {sub.name}
-              </AppLink>
-            ))}
-          </nav>
-        )}
-      </header>
-
-      <div className="mt-6">
-        <AdSlot code={settings.headerAdCode} enabled={settings.adsEnabled} label="Category advertisement" />
-      </div>
-
-      {error && (
-        <div className="py-12 text-center">
-          <p className="text-[var(--text-muted)]">Category articles could not be loaded.</p>
-          <button
-            type="button"
-            onClick={() => void query.refetch()}
-            className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-bold text-white"
-          >
-            Try again
-          </button>
-        </div>
-      )}
-
-      {!loading && !error && totalCount === 0 && (
-        <section className="mx-auto my-12 max-w-xl rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
-          <h2 className="font-display text-2xl">Editorial Guides Coming Soon</h2>
-          <p className="mt-3 text-sm leading-relaxed text-[var(--text-muted)]">
-            We are actively preparing buying guides for <strong>{catDef.name}</strong>. In the meantime, browse our published guides across Home &amp; Living and the main blog archive.
-          </p>
-          <div className="mt-6 flex flex-wrap justify-center gap-3">
-            <AppLink
-              href="/category/home-and-living/"
-              onNavigate={onNavigate}
-              className="rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white"
-            >
-              Explore Home &amp; Living
-            </AppLink>
-            <AppLink
-              href="/blog/"
-              onNavigate={onNavigate}
-              className="rounded-full border border-[var(--border-strong)] px-5 py-2.5 text-sm font-bold text-[var(--text)]"
-            >
-              Browse All Guides
-            </AppLink>
-          </div>
-        </section>
-      )}
-
-      {paged.length > 0 && (
-        <section className="mt-8" id="category-guides">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4">
-            <h2 className="font-display text-2xl">
-              {totalCount} guide{totalCount === 1 ? "" : "s"} in {catDef.name}
-            </h2>
-            <span className="text-sm text-[var(--text-muted)]">Newest published first</span>
-          </div>
-          <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-            {paged.map((a) => (
-              <ArticleCard key={a.id} article={a} onNavigate={onNavigate} />
-            ))}
-          </div>
-          <Pagination
-            page={currentPage}
-            totalPages={totalPages}
-            buildHref={buildCategoryHref}
-            onNavigate={onNavigate}
-            onChange={(p) => {
-              onNavigate(buildCategoryHref(p));
-              scrollToId("category-guides");
-            }}
-            label={`${catDef.name} pages`}
-          />
-        </section>
-      )}
-    </main>
-  );
-}
-
-function ArticleView({
-  slug,
-  settings,
-  initialDetail,
-  onCategoriesLoaded,
-  onNavigate,
-}: {
-  slug: string;
-  settings: Settings;
-  initialDetail?: SsrInitialData["articleDetail"];
-  onCategoriesLoaded: (cats: string[]) => void;
-  onNavigate: (href: string) => void;
-}) {
-  const matchedInitial = initialDetail && initialDetail.slug === slug ? initialDetail : undefined;
-  const query = useQuery({
-    queryKey: ["article", slug],
-    queryFn: () => api.getArticle({ slug }),
-    initialData: matchedInitial
-      ? {
-          article: matchedInitial.article,
-          products: matchedInitial.products,
-          related: matchedInitial.related,
-          popular: matchedInitial.popular,
-          referencedArticles: matchedInitial.referencedArticles,
-        }
-      : undefined,
-    initialDataUpdatedAt: matchedInitial ? Date.now() : 0,
-  });
-
-  useEffect(() => {
-    if (query.data?.categories?.length) {
-      onCategoriesLoaded(query.data.categories);
-    }
-  }, [query.data?.categories, onCategoriesLoaded]);
-
-  const article = query.data?.article ?? null;
-  const products = query.data?.products ?? [];
-  const related = query.data?.related ?? [];
-  const popular = query.data?.popular ?? [];
-  const referencedArticles = useMemo(
-    () => [
-      ...(query.data?.referencedArticles ?? []),
-      ...related,
-      ...popular,
-    ],
-    [query.data?.referencedArticles, related, popular],
-  );
-
-  useEffect(() => {
-    if (query.isPending) return;
-    clearAllJsonLd();
-    if (!article) {
-      setDocumentMeta({
-        title: "Article Not Found (404)",
-        description: "The requested article could not be found on Celebrations Stuff.",
-        robots: "noindex, nofollow",
-      });
-      return;
-    }
-    const base = window.location.origin;
-    const canonical = `${base}${articleHref(article.slug)}`;
-    const catUrl = `${base}${categoryHref(article.category)}`;
-    const desc = article.excerpt || `Read ${article.title} on Celebrations Stuff.`;
-    setDocumentMeta({
-      title: article.title,
-      description: desc,
-      canonical,
-      robots: "index, follow",
-      ogType: "article",
-      ogImage: article.coverImageUrl || undefined,
-      publishedTime: article.createdAt,
-      modifiedTime: article.updatedAt,
-      section: article.category,
-    });
-    setJsonLd(
-      "article",
-      articleJsonLd({
-        title: article.title,
-        description: desc,
-        url: canonical,
-        image: article.coverImageUrl || undefined,
-        datePublished: article.createdAt,
-        dateModified: article.updatedAt,
-        category: article.category,
-      }),
-    );
-    setJsonLd(
-      "breadcrumbs",
-      breadcrumbJsonLd([
-        { name: "Home", url: `${base}/` },
-        { name: article.category, url: catUrl },
-        { name: article.title, url: canonical },
-      ]),
-    );
-  }, [query.isPending, article]);
-
-  if (query.isPending) {
-    return (
-      <main id="main-content" className="mx-auto max-w-6xl px-4 py-20 text-center text-[var(--text-muted)]">
-        Loading buying guide…
-      </main>
-    );
-  }
-
-  if (!article) {
-    return <NotFoundView onNavigate={onNavigate} />;
-  }
-
-  const tags = article.tags
-    .split(",")
-    .map((t) => t.trim())
-    .filter(Boolean);
-  const catLink = categoryHref(article.category);
-  const showUpdated = formatDate(article.updatedAt) !== formatDate(article.createdAt);
-
-  return (
-    <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16 pt-8">
-      <Breadcrumbs
-        items={[{ label: "Home", href: "/" }, { label: article.category, href: catLink }, { label: article.title }]}
-        onNavigate={onNavigate}
-      />
-
-      <div className="mt-6 grid gap-10 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <article className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-[0.14em]">
-            <AppLink href={catLink} onNavigate={onNavigate} className="text-[var(--accent-soft)] hover:underline">
-              {article.category}
-            </AppLink>
-            <span className="text-[var(--text-muted)]" aria-hidden="true">
-              ·
-            </span>
-            <span className="font-medium normal-case tracking-normal text-[var(--text-muted)]">
-              Published <time dateTime={article.createdAt}>{formatDate(article.createdAt)}</time>
-              {showUpdated && (
-                <>
-                  {" "}
-                  · Updated <time dateTime={article.updatedAt}>{formatDate(article.updatedAt)}</time>
-                </>
-              )}{" "}
-              · {readTime(article.content)} min read
-            </span>
-          </div>
-
-          <h1 className="font-display mt-3 text-3xl leading-[1.12] text-[var(--text)] sm:text-[44px]">
-            {article.title}
-          </h1>
-
-          {article.excerpt && (
-            <p className="mt-4 text-lg leading-relaxed text-[var(--text-muted)]">{article.excerpt}</p>
-          )}
-
-          <p className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)] px-4 py-3 text-xs leading-relaxed text-[var(--text-muted)]">
-            {settings.disclosure}{" "}
-            <AppLink
-              href="/affiliate-disclosure/"
-              onNavigate={onNavigate}
-              className="font-semibold text-[var(--text)] underline underline-offset-2"
-            >
-              Read Affiliate Disclosure
-            </AppLink>
-          </p>
-
-          <div className="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)]">
-            <CoverImage
-              article={article}
-              eager
-              width={1200}
-              height={675}
-              sizes="(max-width: 1024px) 100vw, 760px"
-              className="aspect-[16/9] w-full"
-            />
-          </div>
-
-          <div className="mt-5">
-            <AdSlot code={settings.headerAdCode} enabled={settings.adsEnabled} label="Article top advertisement" />
-          </div>
-
-          <ArticleContentWithInlineProducts
-            article={article}
-            products={products}
-            settings={settings}
-            allArticles={referencedArticles}
-            onNavigate={onNavigate}
-          />
-
-          {tags.length > 0 && (
-            <div className="mt-10 flex flex-wrap gap-2" aria-label="Topics">
-              {tags.map((t) => (
-                <AppLink
-                  key={t}
-                  href={`/search/?q=${encodeURIComponent(t)}`}
-                  onNavigate={onNavigate}
-                  className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-xs font-semibold text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text)]"
-                >
-                  {t}
-                </AppLink>
-              ))}
-            </div>
-          )}
-        </article>
-
-        <aside className="min-w-0 lg:sticky lg:top-24 lg:self-start">
-          <div className="flex flex-col gap-6">
-            <AdSlot code={settings.sidebarAdCode} enabled={settings.adsEnabled} label="Sidebar advertisement" />
-
-            <section className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 shadow-[var(--shadow-card)]">
-              <h2 className="font-display border-b border-[var(--border)] py-3 text-lg">Popular Guides</h2>
-              <div className="divide-y divide-[var(--border)]">
-                {popular.length === 0 && <p className="py-4 text-sm text-[var(--text-muted)]">No guides yet.</p>}
-                {popular.map((a) => (
-                  <SidebarArticleRow key={a.id} article={a} onNavigate={onNavigate} />
-                ))}
-              </div>
-            </section>
-
-            {related.length > 0 && (
-              <section className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-2 shadow-[var(--shadow-card)]">
-                <h2 className="font-display border-b border-[var(--border)] py-3 text-lg">Related Guides</h2>
-                <div className="divide-y divide-[var(--border)]">
-                  {related.map((a) => (
-                    <SidebarArticleRow key={a.id} article={a} onNavigate={onNavigate} />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            <section className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)] px-5 py-5">
-              <h2 className="font-display text-lg">Editorial Note</h2>
-              <p className="mt-2 text-sm leading-relaxed text-[var(--text-muted)]">
-                Each guide highlights clear buying criteria and links directly to Amazon so you can check current pricing, specifications, and shipping options.
-              </p>
-              <AppLink
-                href={catLink}
-                onNavigate={onNavigate}
-                className="mt-3 inline-block text-xs font-bold text-[var(--accent-soft)] hover:underline"
-              >
-                More in {article.category} →
-              </AppLink>
-            </section>
-          </div>
-        </aside>
-      </div>
-
-      <div className="mt-12">
-        <AdSlot code={settings.footerAdCode} enabled={settings.adsEnabled} label="Footer advertisement" />
-      </div>
-    </main>
-  );
-}
-
-function SearchView({
-  initialQuery,
-  ssrSearch,
-  onNavigate,
-}: {
-  initialQuery: string;
-  ssrSearch?: SsrInitialData["searchPage"];
-  onNavigate: (href: string) => void;
-}) {
-  const [term, setTerm] = useState(initialQuery);
-  useEffect(() => {
-    setTerm(initialQuery);
-  }, [initialQuery]);
-
-  const trimmed = initialQuery.trim();
-  const matchedSsr = ssrSearch && ssrSearch.query === trimmed ? ssrSearch : undefined;
-  const query = useQuery({
-    queryKey: ["public-articles", "search", trimmed],
-    queryFn: () => api.listPublicArticles({ limit: trimmed ? 100 : 24, ...(trimmed ? { search: trimmed } : {}) }),
-    initialData: matchedSsr
-      ? { articles: matchedSsr.articles, categories: [], popular: [], total: matchedSsr.total }
-      : undefined,
-    initialDataUpdatedAt: matchedSsr ? Date.now() : 0,
-  });
-
-  const results = query.data?.articles ?? [];
-
-  return (
-    <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16 pt-8">
-      <Breadcrumbs items={[{ label: "Home", href: "/" }, { label: "Search" }]} onNavigate={onNavigate} />
-
-      <header className="mt-4 border-b border-[var(--border)] pb-8">
-        <h1 className="font-display text-4xl">Search Buying Guides</h1>
-        <form
-          action="/search/"
-          method="get"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const q = term.trim();
-            onNavigate(q ? `/search/?q=${encodeURIComponent(q)}` : "/search/");
-          }}
-          className="mt-5 flex max-w-2xl flex-wrap gap-2 sm:flex-nowrap"
-        >
-          <label htmlFor="search-page-input" className="sr-only">
-            Search keywords
-          </label>
-          <input
-            id="search-page-input"
-            name="q"
-            type="search"
-            value={term}
-            onChange={(e) => setTerm(e.target.value)}
-            placeholder="Search articles, products, or categories…"
-            className="w-full rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-5 py-2.5 text-base text-[var(--text)] outline-none focus:border-[var(--accent)]"
-          />
-          <button
-            type="submit"
-            className="rounded-full bg-[var(--accent)] px-6 py-2.5 text-sm font-bold text-white hover:bg-[var(--accent-dark)]"
-          >
-            Search
-          </button>
-        </form>
-      </header>
-
-      {query.isPending && <p className="py-12 text-center text-[var(--text-muted)]">Searching guides…</p>}
-
-      {query.isSuccess && (
-        <section className="mt-8" aria-label="Search results">
-          <p className="mb-5 text-sm text-[var(--text-muted)]">
-            {trimmed
-              ? `${results.length} result${results.length === 1 ? "" : "s"} for “${trimmed}”`
-              : `Showing ${results.length} published guide${results.length === 1 ? "" : "s"}`}
-          </p>
-          {results.length === 0 ? (
-            <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
-              <h2 className="font-display text-2xl">No matching guides found</h2>
-              <p className="mt-2 text-sm text-[var(--text-muted)]">
-                Try another keyword or browse all published guides.
-              </p>
-              <AppLink
-                href="/blog/"
-                onNavigate={onNavigate}
-                className="mt-5 inline-block rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white"
-              >
-                Browse All Guides
-              </AppLink>
-            </div>
-          ) : (
-            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {results.map((a) => (
-                <ArticleCard key={a.id} article={a} onNavigate={onNavigate} />
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-    </main>
-  );
-}
-
-function ContactView({ onNavigate }: { onNavigate: (href: string) => void }) {
-  const [form, setForm] = useState({ name: "", email: "", message: "" });
-  const send = useMutation({
-    mutationFn: async () =>
-      await api.submitContactMessage({
-        name: form.name.trim(),
-        email: form.email.trim(),
-        message: form.message.trim(),
-      }),
-    onSuccess: () => setForm({ name: "", email: "", message: "" }),
-  });
-
-  const inputCls =
-    "w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-3.5 py-2.5 text-base text-[var(--text)] outline-none focus:border-[var(--accent)]";
-  const labelCls = "mb-1.5 block text-xs font-bold uppercase tracking-[0.12em] text-[var(--text-muted)]";
-
-  return (
-    <main id="main-content" className="mx-auto max-w-3xl px-4 pb-16 pt-8">
-      <Breadcrumbs items={[{ label: "Home", href: "/" }, { label: "Contact Us" }]} onNavigate={onNavigate} />
-
-      <header className="mt-4 border-b border-[var(--border)] pb-8">
-        <span className="kicker">Get in Touch</span>
-        <h1 className="font-display mt-4 text-4xl leading-tight sm:text-5xl">Contact Us</h1>
-        <p className="mt-3 leading-relaxed text-[var(--text-muted)]">
-          Questions about a guide, a product recommendation, or a topic suggestion? Send us a message and our team will review it.
-        </p>
-      </header>
-
-      {send.isSuccess ? (
-        <div className="mt-8 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-sm">
-          <h2 className="font-display text-2xl">Message sent</h2>
-          <p className="mt-2 text-[var(--text-muted)]">
-            Thank you for reaching out. We have received your message and will reply using the email address provided.
-          </p>
-          <button
-            type="button"
-            onClick={() => send.reset()}
-            className="mt-4 rounded-full border border-[var(--border-strong)] px-5 py-2.5 text-sm font-bold"
-          >
-            Send another message
-          </button>
-        </div>
-      ) : (
-        <form
-          className="mt-8 flex flex-col gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-sm"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (form.name.trim() && form.email.trim() && form.message.trim()) send.mutate();
-          }}
-        >
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className={labelCls} htmlFor="c-name">
-                Your name *
-              </label>
-              <input
-                id="c-name"
-                className={inputCls}
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="Your name"
-                required
-              />
-            </div>
-            <div>
-              <label className={labelCls} htmlFor="c-email">
-                Email address *
-              </label>
-              <input
-                id="c-email"
-                className={inputCls}
-                type="email"
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
-                placeholder="you@example.com"
-                required
-              />
-            </div>
-          </div>
-          <div>
-            <label className={labelCls} htmlFor="c-message">
-              Message *
-            </label>
-            <textarea
-              id="c-message"
-              className={inputCls}
-              rows={6}
-              value={form.message}
-              onChange={(e) => setForm({ ...form, message: e.target.value })}
-              placeholder="How can we help?"
-              required
-              maxLength={2000}
-            />
-          </div>
-          {send.isError && (
-            <p role="alert" className="rounded-lg bg-[var(--danger-bg)] px-3 py-2 text-sm font-medium text-[var(--danger)]">
-              {send.error instanceof ApiError ? send.error.message : "Could not send your message. Please try again."}
-            </p>
-          )}
-          <button
-            type="submit"
-            disabled={!form.name.trim() || !form.email.trim() || !form.message.trim() || send.isPending}
-            className="w-fit rounded-full bg-[var(--accent)] px-7 py-3 text-sm font-bold text-white transition hover:bg-[var(--accent-dark)] disabled:opacity-50"
-          >
-            {send.isPending ? "Sending…" : "Send message"}
-          </button>
-        </form>
-      )}
-    </main>
-  );
-}
-
-function StaticPageView({
-  page,
-  onNavigate,
-}: {
-  page: Exclude<StaticPageKey, "contact">;
-  onNavigate: (href: string) => void;
-}) {
-  const copy = STATIC_PAGES[page];
-  return (
-    <main id="main-content" className="mx-auto max-w-3xl px-4 pb-16 pt-8">
-      <Breadcrumbs items={[{ label: "Home", href: "/" }, { label: copy.metaTitle }]} onNavigate={onNavigate} />
-
-      <article className="mt-4">
-        <header className="border-b border-[var(--border)] pb-8">
-          <span className="kicker">Celebrations Stuff</span>
-          <h1 className="font-display mt-4 text-4xl leading-tight sm:text-5xl">{copy.title}</h1>
-          <p className="mt-4 text-lg leading-relaxed text-[var(--text-muted)]">{copy.intro}</p>
-        </header>
-        <div className="mt-8 flex flex-col gap-8">
-          {copy.sections.map((s) => (
-            <section key={s.heading}>
-              <h2 className="font-display border-b border-[var(--border)] pb-2 text-2xl">{s.heading}</h2>
-              {s.body.map((p, i) => (
-                <p key={i} className="mt-3 leading-relaxed text-[var(--text-muted)]">
-                  {p}
-                </p>
-              ))}
-            </section>
-          ))}
-        </div>
-      </article>
-    </main>
-  );
-}
-
-function NotFoundView({ onNavigate }: { onNavigate: (href: string) => void }) {
-  return (
-    <main id="main-content" className="mx-auto max-w-2xl px-4 py-20 text-center">
-      <span className="kicker">Error 404</span>
-      <h1 className="font-display mt-4 text-4xl sm:text-5xl">Page Not Found</h1>
-      <p className="mt-4 leading-relaxed text-[var(--text-muted)]">
-        The page you requested may have moved or does not exist. Explore our homepage or browse all published buying guides.
-      </p>
-      <div className="mt-8 flex flex-wrap justify-center gap-3">
-        <AppLink
-          href="/"
-          onNavigate={onNavigate}
-          className="rounded-full bg-[var(--accent)] px-6 py-3 text-sm font-bold text-white hover:bg-[var(--accent-dark)]"
-        >
-          Return to Homepage
-        </AppLink>
-        <AppLink
-          href="/blog/"
-          onNavigate={onNavigate}
-          className="rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-6 py-3 text-sm font-bold text-[var(--text)]"
-        >
-          Browse All Guides
-        </AppLink>
-      </div>
-    </main>
-  );
-}
-
 /* ---------------- root application ---------------- */
 
 const FALLBACK_SETTINGS: Settings = {
@@ -3231,7 +1546,7 @@ export function App() {
         setJsonLd("page", pageJsonLd("ContactPage", "Contact Us", desc, `${base}/contact/`));
         setJsonLd("breadcrumbs", breadcrumbJsonLd([{ name: "Home", url: `${base}/` }, { name: "Contact Us", url: `${base}/contact/` }]));
       } else {
-        const copy = STATIC_PAGES[route.page];
+        const copy = STATIC_PAGE_SEO[route.page];
         const url = `${base}/${route.page}/`;
         setDocumentMeta({
           title: copy.metaTitle,
@@ -3290,47 +1605,55 @@ export function App() {
             onNavigate={navigate}
           />
         )}
-        {route.kind === "blog" && (
-          <BlogArchiveView
-            settings={settings}
-            page={route.page}
-            selectedCat={route.category}
-            ssrCategories={activeCategories}
-            ssrArchive={ssrData?.archivePage}
-            onCategoriesLoaded={handleCategoriesLoaded}
-            onNavigate={navigate}
-          />
-        )}
-        {route.kind === "category" && (
-          <CategoryView
-            key={`${route.slug}-${route.page}`}
-            slug={route.slug}
-            page={route.page}
-            settings={settings}
-            ssrCategories={activeCategories}
-            ssrCategory={ssrData?.categoryPage}
-            onCategoriesLoaded={handleCategoriesLoaded}
-            onNavigate={navigate}
-          />
-        )}
-        {route.kind === "article" && (
-          <ArticleView
-            key={route.slug}
-            slug={route.slug}
-            settings={settings}
-            initialDetail={ssrData?.articleDetail}
-            onCategoriesLoaded={handleCategoriesLoaded}
-            onNavigate={navigate}
-          />
-        )}
-        {route.kind === "search" && (
-          <SearchView initialQuery={route.query} ssrSearch={ssrData?.searchPage} onNavigate={navigate} />
-        )}
-        {route.kind === "page" && route.page === "contact" && <ContactView onNavigate={navigate} />}
-        {route.kind === "page" && route.page !== "contact" && (
-          <StaticPageView page={route.page} onNavigate={navigate} />
-        )}
-        {route.kind === "not-found" && <NotFoundView onNavigate={navigate} />}
+        <Suspense
+          fallback={
+            <main className="mx-auto max-w-6xl px-4 py-16 text-center text-sm text-[var(--text-muted)]">
+              Loading guide…
+            </main>
+          }
+        >
+          {route.kind === "blog" && (
+            <BlogArchiveView
+              settings={settings}
+              page={route.page}
+              selectedCat={route.category}
+              ssrCategories={activeCategories}
+              ssrArchive={ssrData?.archivePage}
+              onCategoriesLoaded={handleCategoriesLoaded}
+              onNavigate={navigate}
+            />
+          )}
+          {route.kind === "category" && (
+            <CategoryView
+              key={`${route.slug}-${route.page}`}
+              slug={route.slug}
+              page={route.page}
+              settings={settings}
+              ssrCategories={activeCategories}
+              ssrCategory={ssrData?.categoryPage}
+              onCategoriesLoaded={handleCategoriesLoaded}
+              onNavigate={navigate}
+            />
+          )}
+          {route.kind === "article" && (
+            <ArticleView
+              key={route.slug}
+              slug={route.slug}
+              settings={settings}
+              initialDetail={ssrData?.articleDetail}
+              onCategoriesLoaded={handleCategoriesLoaded}
+              onNavigate={navigate}
+            />
+          )}
+          {route.kind === "search" && (
+            <SearchView initialQuery={route.query} ssrSearch={ssrData?.searchPage} onNavigate={navigate} />
+          )}
+          {route.kind === "page" && route.page === "contact" && <ContactView onNavigate={navigate} />}
+          {route.kind === "page" && route.page !== "contact" && (
+            <StaticPageView page={route.page} onNavigate={navigate} />
+          )}
+          {route.kind === "not-found" && <NotFoundView onNavigate={navigate} />}
+        </Suspense>
       </div>
       <SiteFooter settings={settings} onNavigate={navigate} />
     </div>

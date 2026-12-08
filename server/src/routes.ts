@@ -19,6 +19,7 @@ import {
   fetchHomePageData,
   fetchPagedPublicArticles,
 } from "./public-data.js";
+import { getOrComputeApi, invalidatePublicCache } from "./cache.js";
 import {
   articleInputSchema,
   contactSchema,
@@ -185,17 +186,35 @@ export function createApiRouter(db: Db): Router {
     ok(res, { authenticated: true, user: { id: authed.adminId, email: authed.adminEmail }, admin: { id: authed.adminId, email: authed.adminEmail }, csrfToken });
   });
 
+  const utcDayKey = () => new Date().toISOString().slice(0, 10);
+
   // ---------- public: settings ----------
-  r.get("/settings", async (_req, res) => {
-    const s = await ensureSettings(db);
-    ok(res, { settings: toSettings(s) });
+  r.get("/settings", async (req, res) => {
+    const bypass = Boolean(req.cookies?.cs_session);
+    const data = bypass
+      ? toSettings(await ensureSettings(db))
+      : await getOrComputeApi("api:settings", async () => toSettings(await ensureSettings(db)));
+    if (!bypass) res.setHeader("Cache-Control", "public, max-age=30, must-revalidate");
+    else res.setHeader("Cache-Control", "private, no-store");
+    ok(res, { settings: data });
   });
 
   // ---------- public: homepage route-specific summary payload ----------
   r.get("/home", async (req, res) => {
     const batchLimit = Math.min(48, Math.max(1, parseQueryLimit(req.query.trendingLimit, 6)));
-    const tag = await getAmazonTag(db);
-    const homeData = await fetchHomePageData(db, tag, batchLimit);
+    const bypass = Boolean(req.cookies?.cs_session);
+    const key = `api:home:${utcDayKey()}:${batchLimit}`;
+    const homeData = bypass
+      ? await (async () => {
+          const tag = await getAmazonTag(db);
+          return fetchHomePageData(db, tag, batchLimit);
+        })()
+      : await getOrComputeApi(key, async () => {
+          const tag = await getAmazonTag(db);
+          return fetchHomePageData(db, tag, batchLimit);
+        });
+    if (!bypass) res.setHeader("Cache-Control", "public, max-age=30, must-revalidate");
+    else res.setHeader("Cache-Control", "private, no-store");
     ok(res, homeData);
   });
 
@@ -204,8 +223,18 @@ export function createApiRouter(db: Db): Router {
     const limit = Math.min(72, Math.max(1, parseQueryLimit(req.query.limit, 12)));
     const rawOffset = typeof req.query.offset === "string" ? Number.parseInt(req.query.offset, 10) : 0;
     const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
-    const tag = await getAmazonTag(db);
-    const pool = await getTrendingProductsPool(db, tag, 48);
+    const bypass = Boolean(req.cookies?.cs_session);
+    const pool = bypass
+      ? await (async () => {
+          const tag = await getAmazonTag(db);
+          return getTrendingProductsPool(db, tag, 48);
+        })()
+      : await getOrComputeApi(`api:trending-pool:${utcDayKey()}`, async () => {
+          const tag = await getAmazonTag(db);
+          return getTrendingProductsPool(db, tag, 48);
+        });
+    if (!bypass) res.setHeader("Cache-Control", "public, max-age=60, must-revalidate");
+    else res.setHeader("Cache-Control", "private, no-store");
     ok(res, {
       products: pool.slice(offset, offset + limit),
       total: pool.length,
@@ -222,8 +251,15 @@ export function createApiRouter(db: Db): Router {
     const category = typeof req.query.category === "string" ? req.query.category : undefined;
     const categorySlug = typeof req.query.categorySlug === "string" ? req.query.categorySlug : undefined;
     const search = typeof req.query.search === "string" ? req.query.search : undefined;
+    const bypass = Boolean(req.cookies?.cs_session) || Boolean(search && search.length > 80);
 
-    const result = await fetchPagedPublicArticles(db, { page, limit, category, categorySlug, search });
+    const key = `api:articles:p=${page}&l=${limit}&c=${encodeURIComponent(category ?? "")}&cs=${encodeURIComponent(categorySlug ?? "")}&s=${encodeURIComponent(search ?? "")}`;
+    const result = bypass
+      ? await fetchPagedPublicArticles(db, { page, limit, category, categorySlug, search })
+      : await getOrComputeApi(key, () => fetchPagedPublicArticles(db, { page, limit, category, categorySlug, search }));
+
+    if (!bypass) res.setHeader("Cache-Control", "public, max-age=30, must-revalidate");
+    else res.setHeader("Cache-Control", "private, no-store");
     ok(res, {
       articles: result.articles,
       categories: result.activeCategories,
@@ -237,9 +273,28 @@ export function createApiRouter(db: Db): Router {
 
   r.get("/articles/:slug", async (req, res) => {
     const slug = req.params.slug;
-    const tag = await getAmazonTag(db);
-    const detail = await fetchArticleDetailData(db, slug, tag, { incrementViews: true });
+    const bypass = Boolean(req.cookies?.cs_session);
+    const detail = bypass
+      ? await (async () => {
+          const tag = await getAmazonTag(db);
+          return fetchArticleDetailData(db, slug, tag, { incrementViews: true });
+        })()
+      : await getOrComputeApi(`api:article:${slug}`, async () => {
+          const tag = await getAmazonTag(db);
+          return fetchArticleDetailData(db, slug, tag, { incrementViews: false });
+        });
     if (!detail) throw notFound("Article");
+    if (!bypass) {
+      // Non-blocking view increment even when served from cache
+      void db
+        .update(articles)
+        .set({ views: sql`${articles.views} + 1` })
+        .where(eq(articles.id, detail.article.id))
+        .catch(() => {});
+      res.setHeader("Cache-Control", "public, max-age=30, must-revalidate");
+    } else {
+      res.setHeader("Cache-Control", "private, no-store");
+    }
     ok(res, {
       article: detail.article,
       products: detail.products,
@@ -272,6 +327,7 @@ export function createApiRouter(db: Db): Router {
     if (!parsed.success) throw new ApiError(400, "validation", parsed.error.issues[0]?.message ?? "Invalid input");
     await ensureSettings(db);
     await db.update(siteSettings).set(parsed.data).where(eq(siteSettings.id, 1));
+    invalidatePublicCache();
     ok(res, {});
   });
 
@@ -304,6 +360,7 @@ export function createApiRouter(db: Db): Router {
     const now = new Date();
     const slug = await uniqueSlug(db, slugify(parsed.data.title));
     const inserted = await db.insert(articles).values({ ...parsed.data, slug, views: 0, createdAt: now, updatedAt: now }).$returningId();
+    invalidatePublicCache();
     ok(res, { id: inserted[0]!.id, slug }, 201);
   });
 
@@ -317,6 +374,7 @@ export function createApiRouter(db: Db): Router {
       .update(articles)
       .set({ ...parsed.data, updatedAt: new Date() })
       .where(eq(articles.id, id));
+    invalidatePublicCache();
     ok(res, { id, slug: existing.slug });
   });
 
@@ -333,6 +391,7 @@ export function createApiRouter(db: Db): Router {
       // ignore
     }
     await db.delete(articles).where(eq(articles.id, id));
+    invalidatePublicCache();
     ok(res, {});
   });
 
@@ -463,6 +522,7 @@ export function createApiRouter(db: Db): Router {
       createdAt: new Date(),
     });
 
+    invalidatePublicCache();
     ok(res, { linked: true, productId, articleId }, 201);
   });
 
@@ -476,6 +536,7 @@ export function createApiRouter(db: Db): Router {
       .delete(articleProducts)
       .where(and(eq(articleProducts.articleId, articleId), eq(articleProducts.productId, productId)));
 
+    invalidatePublicCache();
     ok(res, { unlinked: true });
   });
 
@@ -498,6 +559,7 @@ export function createApiRouter(db: Db): Router {
         .where(and(eq(articleProducts.articleId, articleId), eq(articleProducts.productId, item.productId)));
     }
 
+    invalidatePublicCache();
     ok(res, { reordered: true });
   });
 
@@ -551,6 +613,7 @@ export function createApiRouter(db: Db): Router {
           await db.update(products).set({ imageUrl: parsed.data.imageUrl }).where(eq(products.id, existingProd.id));
         }
 
+        invalidatePublicCache();
         return ok(res, { id: existingProd.id, linkedExisting: true, title: existingProd.title }, 200);
       }
     }
@@ -580,6 +643,7 @@ export function createApiRouter(db: Db): Router {
       // fallback
     }
 
+    invalidatePublicCache();
     ok(res, { id: newId }, 201);
   });
 
@@ -624,6 +688,7 @@ export function createApiRouter(db: Db): Router {
       // ignore
     }
 
+    invalidatePublicCache();
     ok(res, { id });
   });
 
@@ -635,6 +700,7 @@ export function createApiRouter(db: Db): Router {
       // ignore
     }
     await db.delete(products).where(eq(products.id, id));
+    invalidatePublicCache();
     ok(res, {});
   });
 

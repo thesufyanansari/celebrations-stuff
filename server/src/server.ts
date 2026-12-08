@@ -1,3 +1,4 @@
+import compression from "compression";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import rateLimit from "express-rate-limit";
 import helmet from "helmet";
@@ -9,6 +10,9 @@ import { asc, desc, eq } from "drizzle-orm";
 import { getDb, closeDb, verifyDbConnection } from "./db.js";
 import { createApiRouter, ApiError } from "./routes.js";
 import { getSessionSecret } from "./auth.js";
+import { getOrComputeApi } from "./cache.js";
+import { getPublishedCategoryStats } from "./serializers.js";
+import { handleMediaImage } from "./media.js";
 import { articles } from "./schema.js";
 import { escapeHtml, formatErrorDetails, log } from "./lib.js";
 import { renderSsrPage } from "./ssr.js";
@@ -28,10 +32,24 @@ export function createApp(): Express {
   app.set("trust proxy", "loopback, linklocal, uniquelocal");
   app.disable("x-powered-by");
   app.use(helmet({ contentSecurityPolicy: false })); // CSP is the frontend's job (AdSense inline code); helmet still sets the other headers.
+  app.use(
+    compression({
+      threshold: 1024,
+      filter: (req, res) => {
+        if (req.path.startsWith("/api/media/")) return false;
+        return compression.filter(req, res);
+      },
+    }),
+  );
   app.use(express.json({ limit: "1mb" }));
   app.use(cookieParser());
 
-  // Global rate limit: 300 requests / 15 min per IP.
+  // First-party cached/resized cover media endpoint (exempt from API rate limits).
+  app.get("/api/media/image", (req, res, next) => {
+    void handleMediaImage(req, res).catch(next);
+  });
+
+  // Global rate limit: 300 requests / 15 min per IP (excluding media tiles).
   app.use(
     "/api/",
     rateLimit({
@@ -40,6 +58,7 @@ export function createApp(): Express {
       standardHeaders: "draft-7",
       legacyHeaders: false,
       validate: { trustProxy: false },
+      skip: (req) => req.path.startsWith("/media/"),
       handler: (_req, res) => {
         res.status(429).json({ error: { code: "rate_limited", message: "Too many requests, try again later" } });
       },
@@ -54,58 +73,63 @@ export function createApp(): Express {
 
   app.get("/sitemap.xml", async (_req, res) => {
     try {
-      const siteUrl = (process.env.SITE_URL ?? "https://celebrationsstuff.com").replace(/\/$/, "");
-      const rows = await db.select().from(articles).where(eq(articles.status, "published")).orderBy(desc(articles.updatedAt));
-      const latestMod = rows[0] ? new Date(rows[0].updatedAt).toISOString().slice(0, 10) : undefined;
+      const xml = await getOrComputeApi("sitemap.xml", async () => {
+        const siteUrl = (process.env.SITE_URL ?? "https://celebrationsstuff.com").replace(/\/$/, "");
+        const rows = await db
+          .select({ slug: articles.slug, category: articles.category, updatedAt: articles.updatedAt })
+          .from(articles)
+          .where(eq(articles.status, "published"))
+          .orderBy(desc(articles.updatedAt));
+        const latestMod = rows[0] ? new Date(rows[0].updatedAt).toISOString().slice(0, 10) : undefined;
 
-      const urlMap = new Map<string, string | undefined>();
-      const addUrl = (pathSuffix: string, lastmod?: string) => {
-        const loc = `${siteUrl}${pathSuffix}`;
-        if (!urlMap.has(loc)) urlMap.set(loc, lastmod);
-      };
+        const urlMap = new Map<string, string | undefined>();
+        const addUrl = (pathSuffix: string, lastmod?: string) => {
+          const loc = `${siteUrl}${pathSuffix}`;
+          if (!urlMap.has(loc)) urlMap.set(loc, lastmod);
+        };
 
-      addUrl("/", latestMod);
-      addUrl("/blog/", latestMod);
-      addUrl("/about/");
-      addUrl("/contact/");
-      addUrl("/affiliate-disclosure/");
-      addUrl("/privacy-policy/");
-      addUrl("/terms-and-conditions/");
-      addUrl("/disclaimer/");
+        addUrl("/", latestMod);
+        addUrl("/blog/", latestMod);
+        addUrl("/about/");
+        addUrl("/contact/");
+        addUrl("/affiliate-disclosure/");
+        addUrl("/privacy-policy/");
+        addUrl("/terms-and-conditions/");
+        addUrl("/disclaimer/");
 
-      // Include only category archives that actually have published articles.
-      for (const group of PRIMARY_TAXONOMY) {
-        const groupMatch = matchingCategoryNames({ name: group.name, slug: group.slug, blurb: group.blurb });
-        const groupRows = rows.filter((a) => groupMatch.has(a.category.trim().toLowerCase()));
-        if (groupRows.length > 0) {
-          addUrl(`/category/${group.slug}/`, new Date(groupRows[0]!.updatedAt).toISOString().slice(0, 10));
-        }
-        for (const sub of group.subcategories) {
-          const subRows = rows.filter((a) => a.category.trim().toLowerCase() === sub.name.toLowerCase());
-          if (subRows.length > 0) {
-            addUrl(`/category/${sub.slug}/`, new Date(subRows[0]!.updatedAt).toISOString().slice(0, 10));
+        for (const group of PRIMARY_TAXONOMY) {
+          const groupMatch = matchingCategoryNames({ name: group.name, slug: group.slug, blurb: group.blurb });
+          const groupRows = rows.filter((a) => groupMatch.has(a.category.trim().toLowerCase()));
+          if (groupRows.length > 0) {
+            addUrl(`/category/${group.slug}/`, new Date(groupRows[0]!.updatedAt).toISOString().slice(0, 10));
+          }
+          for (const sub of group.subcategories) {
+            const subRows = rows.filter((a) => a.category.trim().toLowerCase() === sub.name.toLowerCase());
+            if (subRows.length > 0) {
+              addUrl(`/category/${sub.slug}/`, new Date(subRows[0]!.updatedAt).toISOString().slice(0, 10));
+            }
           }
         }
-      }
-      // Also include any custom DB article categories not listed in PRIMARY_TAXONOMY.
-      for (const row of rows) {
-        const cat = row.category.trim();
-        if (!cat) continue;
-        const found = findCategoryBySlugOrName(cat);
-        const slug = found?.slug ?? slugifyCategory(cat);
-        if (slug) {
-          addUrl(`/category/${slug}/`, new Date(row.updatedAt).toISOString().slice(0, 10));
+        for (const row of rows) {
+          const cat = row.category.trim();
+          if (!cat) continue;
+          const found = findCategoryBySlugOrName(cat);
+          const slug = found?.slug ?? slugifyCategory(cat);
+          if (slug) {
+            addUrl(`/category/${slug}/`, new Date(row.updatedAt).toISOString().slice(0, 10));
+          }
         }
-      }
 
-      for (const a of rows) {
-        addUrl(`/blog/${encodeURIComponent(a.slug)}/`, new Date(a.updatedAt).toISOString().slice(0, 10));
-      }
+        for (const a of rows) {
+          addUrl(`/blog/${encodeURIComponent(a.slug)}/`, new Date(a.updatedAt).toISOString().slice(0, 10));
+        }
 
-      const entries = [...urlMap.entries()].slice(0, 50_000);
-      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries
-        .map(([loc, lastmod]) => `  <url><loc>${escapeHtml(loc)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`)
-        .join("\n")}\n</urlset>\n`;
+        const entries = [...urlMap.entries()].slice(0, 50_000);
+        return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries
+          .map(([loc, lastmod]) => `  <url><loc>${escapeHtml(loc)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`)
+          .join("\n")}\n</urlset>\n`;
+      });
+      res.setHeader("Cache-Control", "public, max-age=300, must-revalidate");
       res.type("application/xml").send(xml);
     } catch (e) {
       log("error", "sitemap failed", formatErrorDetails(e));
@@ -138,6 +162,10 @@ export function createApp(): Express {
     const assetsDir = path.join(clientDist, "assets");
     if (fs.existsSync(assetsDir)) {
       app.use("/assets", express.static(assetsDir, { maxAge: "1y", immutable: true }));
+    }
+    const fontsDir = path.join(clientDist, "fonts");
+    if (fs.existsSync(fontsDir)) {
+      app.use("/fonts", express.static(fontsDir, { maxAge: "1y", immutable: true }));
     }
     app.use(express.static(clientDist, { index: false, maxAge: "1d" }));
 
@@ -203,8 +231,8 @@ export function createApp(): Express {
           // Check if a published DB article uses this category name/slug.
           try {
             const slugCandidate = slugifyCategory(rawParam);
-            const pubRows = await db.select({ category: articles.category }).from(articles).where(eq(articles.status, "published"));
-            const matched = pubRows.find((r) => slugifyCategory(r.category) === slugCandidate);
+            const stats = await getOrComputeApi("server:pub-category-stats", () => getPublishedCategoryStats(db));
+            const matched = stats.activeCategories.find((c) => slugifyCategory(c) === slugCandidate);
             if (matched) targetPath = `/category/${slugCandidate}/`;
           } catch {
             // Defer DB failures to SSR/error handling.
