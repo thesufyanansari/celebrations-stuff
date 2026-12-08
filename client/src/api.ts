@@ -28,21 +28,37 @@ export interface Settings {
   disclosure: string;
 }
 
-export interface Article {
+export interface ArticleSummary {
   id: number;
   title: string;
   slug: string;
   excerpt: string;
-  content: string;
   coverImageUrl: string;
   category: string;
-  tags: string;
   status: string;
   featured: boolean;
   views: number;
   createdAt: string;
   updatedAt: string;
   productCount: number;
+  readTimeMinutes?: number;
+}
+
+export interface Article extends ArticleSummary {
+  content: string;
+  tags: string;
+}
+
+export interface HomeDataResponse {
+  featuredArticle: ArticleSummary | null;
+  latestArticles: ArticleSummary[];
+  homeLivingArticles: ArticleSummary[];
+  categoryCounts: Record<string, number>;
+  activeCategories: string[];
+  totalArticles: number;
+  popular: ArticleSummary[];
+  featuredProducts: FeaturedProduct[];
+  featuredProductsTotal: number;
 }
 
 export interface Product {
@@ -80,6 +96,9 @@ export interface FeaturedProduct extends Product {
 
 export interface FeaturedProductsResponse {
   products: FeaturedProduct[];
+  total?: number;
+  offset?: number;
+  limit?: number;
 }
 
 export interface ContactMessage {
@@ -98,14 +117,21 @@ export interface SettingsResponse {
   settings: Settings;
 }
 export interface ListPublicArticlesResponse {
-  articles: Article[];
+  articles: ArticleSummary[];
   categories: string[];
-  popular: Article[];
+  popular: ArticleSummary[];
+  total?: number;
+  totalAll?: number;
+  page?: number;
+  totalPages?: number;
 }
 export interface GetArticleResponse {
   article: Article | null;
   products: Product[];
-  related: Article[];
+  related: ArticleSummary[];
+  popular?: ArticleSummary[];
+  referencedArticles?: ArticleSummary[];
+  categories?: string[];
 }
 export interface ListAllArticlesResponse {
   articles: Article[];
@@ -236,13 +262,35 @@ export const api = {
     return request<SettingsResponse>("/api/settings");
   },
 
-  getFeaturedProducts(args: { limit?: number } = {}): Promise<FeaturedProductsResponse> {
-    return request<FeaturedProductsResponse>(`/api/featured-products${queryString({ limit: args.limit })}`);
+  getHomeData(args: { trendingLimit?: number } = {}): Promise<HomeDataResponse> {
+    return request<HomeDataResponse>(`/api/home${queryString({ trendingLimit: args.trendingLimit })}`);
   },
 
-  listPublicArticles(args: { category?: string; search?: string; limit?: number }): Promise<ListPublicArticlesResponse> {
+  getFeaturedProducts(
+    args: { limit?: number; offset?: number } = {},
+    init?: RequestInit,
+  ): Promise<FeaturedProductsResponse> {
+    return request<FeaturedProductsResponse>(
+      `/api/featured-products${queryString({ limit: args.limit, offset: args.offset })}`,
+      init,
+    );
+  },
+
+  listPublicArticles(args: {
+    category?: string;
+    categorySlug?: string;
+    search?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<ListPublicArticlesResponse> {
     return request<ListPublicArticlesResponse>(
-      `/api/articles${queryString({ category: args.category, search: args.search, limit: args.limit })}`,
+      `/api/articles${queryString({
+        category: args.category,
+        categorySlug: args.categorySlug,
+        search: args.search,
+        page: args.page,
+        limit: args.limit,
+      })}`,
     );
   },
 

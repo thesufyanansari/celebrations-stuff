@@ -1,19 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
-import { asc, desc, eq } from "drizzle-orm";
 import type { Request, Response } from "express";
 import type { Db } from "./db.js";
-import { articles, products, siteSettings } from "./schema.js";
 import { escapeHtml, log, parseArticleSections, plainText, slugToTitleFallback, withTag } from "./lib.js";
-import { getProductsForArticle, getTrendingProducts, productCounts, toArticle, toProduct, toSettings } from "./serializers.js";
+import { getPublishedCategoryStats, toProduct } from "./serializers.js";
+import {
+  fetchArticleDetailData,
+  fetchHomePageData,
+  fetchPagedPublicArticles,
+  fetchSettingsOrDefault,
+  type SerializedArticleSummary,
+} from "./public-data.js";
 import {
   PRIMARY_TAXONOMY,
-  findCategoryBySlugOrName,
-  matchingCategoryNames,
   parentGroupForCategory,
-  slugifyCategory,
   type CategoryDef,
 } from "./taxonomy.js";
+
+const BLOG_PAGE_SIZE = 12;
+const CATEGORY_PAGE_SIZE = 20;
 
 const DEFAULT_DISCLOSURE =
   "As an Amazon Associate, this site earns from qualifying purchases. Prices and availability are accurate as of the date/time indicated and are subject to change.";
@@ -241,7 +246,7 @@ function renderInlineProductHtml(
 
 function replaceInternalUrlsInText(
   text: string,
-  articleMapBySlug?: Map<string, typeof articles.$inferSelect>,
+  articleMapBySlug?: Map<string, Pick<SerializedArticleSummary, "title" | "category" | "coverImageUrl">>,
 ): string {
   return text.replace(/https?:\/\/(?:www\.)?celebrationsstuff\.com\/blog\/([a-z0-9-]+)\/?/gi, (_, slug) => {
     const cleanSlug = String(slug).toLowerCase();
@@ -313,7 +318,7 @@ function renderMarkdownHtml(
   articleTitle: string,
   articleProducts: ProductRow[] = [],
   amazonTag = "",
-  publishedArticlesMap?: Map<string, typeof articles.$inferSelect>,
+  publishedArticlesMap?: Map<string, Pick<SerializedArticleSummary, "title" | "category" | "coverImageUrl">>,
 ): string {
   const { sections, unassigned } = parseArticleSections(markdown, articleTitle, articleProducts);
 
@@ -539,6 +544,38 @@ function ssrShellLayout(siteName: string, disclosure: string, mainHtml: string):
 </div>`;
 }
 
+function parsePageParam(raw: unknown): number {
+  const n = typeof raw === "string" ? Number.parseInt(raw, 10) : NaN;
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
+
+function renderSsrPagination(basePath: string, page: number, totalPages: number, extraParams: Record<string, string> = {}): string {
+  if (totalPages <= 1) return "";
+  const buildHref = (p: number) => {
+    const params = new URLSearchParams(extraParams);
+    if (p > 1) params.set("page", String(p));
+    const qs = params.toString();
+    return qs ? `${basePath}?${qs}` : basePath;
+  };
+  const links: string[] = [];
+  if (page > 1) {
+    links.push(`<a href="${escapeHtml(buildHref(page - 1))}" rel="prev" class="rounded-full border border-[var(--border)] px-3.5 py-2 text-sm font-semibold">← Prev</a>`);
+  }
+  const start = Math.max(1, page - 2);
+  const end = Math.min(totalPages, page + 2);
+  for (let p = start; p <= end; p++) {
+    links.push(
+      p === page
+        ? `<span aria-current="page" class="rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white">${p}</span>`
+        : `<a href="${escapeHtml(buildHref(p))}" class="rounded-full border border-[var(--border)] px-3.5 py-2 text-sm font-semibold">${p}</a>`,
+    );
+  }
+  if (page < totalPages) {
+    links.push(`<a href="${escapeHtml(buildHref(page + 1))}" rel="next" class="rounded-full border border-[var(--border)] px-3.5 py-2 text-sm font-semibold">Next →</a>`);
+  }
+  return `<nav aria-label="Pagination" class="mt-8 flex flex-wrap items-center justify-center gap-2">${links.join("")}</nav>`;
+}
+
 export async function renderSsrPage(
   req: Request,
   res: Response,
@@ -570,19 +607,10 @@ export async function renderSsrPage(
     return;
   }
 
-  let settingsRow: typeof siteSettings.$inferSelect | undefined;
-  let publishedArticles: (typeof articles.$inferSelect)[] = [];
-  let counts = new Map<number, number>();
+  let serializedSettings: Awaited<ReturnType<typeof fetchSettingsOrDefault>>;
   try {
-    settingsRow = (await db.select().from(siteSettings).limit(1))[0];
-    publishedArticles = await db
-      .select()
-      .from(articles)
-      .where(eq(articles.status, "published"))
-      .orderBy(desc(articles.createdAt));
-    counts = await productCounts(db);
+    serializedSettings = await fetchSettingsOrDefault(db);
   } catch (err) {
-    // Let global handler log diagnostics cleanly, or serve fallback shell for DB outage.
     log("error", "ssr database fetch failed", { path: pathname, error: String(err) });
     const html = injectHeadAndBody(shell, {
       title: "Celebrations Stuff",
@@ -594,521 +622,562 @@ export async function renderSsrPage(
     return;
   }
 
-  const siteName = settingsRow?.siteName ?? "Celebrations Stuff";
-  const tagline =
-    settingsRow?.tagline ??
-    "Thoughtful gift guides, verified Amazon picks, and celebration ideas for life's most special moments.";
-  const disclosure = settingsRow?.disclosure ?? DEFAULT_DISCLOSURE;
-  const amazonTag = settingsRow?.amazonTag ?? "celebratio0f9-20";
+  const { siteName, tagline, disclosure, amazonTag } = serializedSettings;
 
-  const serializedSettings = settingsRow
-    ? toSettings(settingsRow)
-    : {
-        siteName,
-        tagline,
-        amazonTag,
-        adsEnabled: true,
-        headerAdCode: "",
-        sidebarAdCode: "",
-        inArticleAdCode: "",
-        footerAdCode: "",
-        disclosure,
-      };
-  const serializedArticles = publishedArticles.map((a) => toArticle(a, counts.get(a.id) ?? 0));
-  const serializedPopular = [...publishedArticles]
-    .sort((a, b) => b.views - a.views)
-    .slice(0, 5)
-    .map((a) => toArticle(a, counts.get(a.id) ?? 0));
-  const baseInitialData = {
-    settings: serializedSettings,
-    articles: serializedArticles,
-    popular: serializedPopular,
-  };
+  try {
+    // 1. Homepage: /
+    if (pathname === "/") {
+      const canonical = `${siteUrl}/`;
+      const homePage = await fetchHomePageData(db, amazonTag, 6);
+      const feat = homePage.featuredArticle;
+      const featuredCoverHtml =
+        feat && feat.coverImageUrl
+          ? `<a href="/blog/${encodeURIComponent(feat.slug)}/" aria-label="${escapeHtml(feat.title)}" class="block bg-[var(--surface-alt)]"><img src="${escapeHtml(feat.coverImageUrl)}" alt="${escapeHtml(feat.title)}" width="1200" height="750" loading="eager" fetchpriority="high" decoding="async" class="aspect-[16/10] h-full w-full object-cover" /></a>`
+          : "";
 
-  // 1. Homepage: /
-  if (pathname === "/") {
-    const canonical = `${siteUrl}/`;
-    const featured = publishedArticles.filter((a) => a.featured).slice(0, 3);
-    const latest = publishedArticles.slice(0, 9);
-    const trendingProducts = await getTrendingProducts(db, amazonTag, 48);
-    const mainHtml = `
-      <section>
-        <h1 class="font-display text-4xl">Thoughtful Buying Guides &amp; Curated Amazon Finds</h1>
-        <p class="mt-3 text-lg text-[var(--text-muted)]">${escapeHtml(tagline)}</p>
-        <p class="mt-4"><a href="/blog/" class="font-semibold underline">Browse all buying guides</a></p>
-      </section>
-      ${
-        featured.length
-          ? `<section class="mt-10"><h2>Featured Guides</h2><ul>${featured
-              .map(
-                (a) =>
-                  `<li><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a> — ${escapeHtml(a.excerpt)}</li>`,
-              )
-              .join("")}</ul></section>`
-          : ""
-      }
-      ${
-        trendingProducts.length > 0
-          ? `<section class="mt-14" aria-labelledby="finds-heading">
-              <div class="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--border)] pb-3">
-                <div class="flex flex-wrap items-baseline gap-3">
-                  <h2 id="finds-heading" class="font-display text-2xl sm:text-3xl">Trending Amazon Finds</h2>
-                  <a href="/affiliate-disclosure/" class="text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline">Affiliate disclosure</a>
-                </div>
-              </div>
-              <div class="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                ${trendingProducts
-                  .slice(0, 3)
-                  .map((p, i) => {
-                    const visibility = i === 0 ? "flex" : i === 1 ? "hidden sm:flex" : "hidden lg:flex";
-                    return renderTrendingProductCardHtml(p, amazonTag, visibility);
-                  })
-                  .join("\n")}
-              </div>
-            </section>`
-          : ""
-      }
-      <section class="mt-10">
-        <h2>Latest Articles</h2>
-        <ul>${latest
-          .map(
-            (a) =>
-              `<li><article><h3><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h3><p>${escapeHtml(a.excerpt)}</p></article></li>`,
-          )
-          .join("")}</ul>
-      </section>`;
-
-    const html = injectHeadAndBody(shell, {
-      title: siteName,
-      description: tagline,
-      robots: "index, follow",
-      canonical,
-      ogType: "website",
-      jsonLd: [
-        {
-          id: "website",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "WebSite",
-            name: siteName,
-            url: canonical,
-            description: tagline,
-            potentialAction: {
-              "@type": "SearchAction",
-              target: `${siteUrl}/search/?q={search_term_string}`,
-              "query-input": "required name=search_term_string",
-            },
-          },
-        },
-        {
-          id: "organization",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "Organization",
-            name: siteName,
-            url: canonical,
-            logo: `${siteUrl}/favicon.png`,
-          },
-        },
-      ],
-      bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: { ...baseInitialData, featuredProducts: trendingProducts },
-    });
-    res.type("text/html").send(html);
-    return;
-  }
-
-  // 2. Blog Archive: /blog/
-  if (pathname === "/blog/") {
-    const canonical = `${siteUrl}/blog/`;
-    const descText =
-      "Browse all editorial buying guides, gift roundups, kitchen essentials, and curated Amazon recommendations from Celebrations Stuff.";
-    const mainHtml = `
-      <section>
-        <h1 class="font-display text-4xl">All Buying Guides &amp; Articles</h1>
-        <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(descText)}</p>
-        <ul class="mt-6 space-y-4">
-          ${publishedArticles
-            .map(
-              (a) =>
-                `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
-            )
-            .join("")}
-        </ul>
-      </section>`;
-    const html = injectHeadAndBody(shell, {
-      title: "Blog & All Buying Guides",
-      description: descText,
-      robots: "index, follow",
-      canonical,
-      jsonLd: [
-        {
-          id: "collection",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "CollectionPage",
-            name: "Blog & All Buying Guides",
-            description: descText,
-            url: canonical,
-          },
-        },
-        {
-          id: "breadcrumbs",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
-              { "@type": "ListItem", position: 2, name: "Blog", item: canonical },
-            ],
-          },
-        },
-      ],
-      bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: baseInitialData,
-    });
-    res.type("text/html").send(html);
-    return;
-  }
-
-  // 3. Article Detail: /blog/:slug/
-  const blogArticleMatch = pathname.match(/^\/blog\/([^/]+)\/$/);
-  if (blogArticleMatch) {
-    const slug = decodeURIComponent(blogArticleMatch[1]!);
-    const article = publishedArticles.find((a) => a.slug === slug);
-    if (!article) {
-      renderNotFound(res, shell, siteName, disclosure, siteUrl);
-      return;
-    }
-
-    const articleProducts = await getProductsForArticle(db, article.id);
-
-    const canonical = `${siteUrl}/blog/${encodeURIComponent(article.slug)}/`;
-    const catObj = findCategoryBySlugOrName(article.category);
-    const catSlug = catObj?.slug ?? slugifyCategory(article.category);
-    const catUrl = `${siteUrl}/category/${catSlug}/`;
-    const descText = article.excerpt || plainText(article.content);
-    const publishedIso = new Date(article.createdAt).toISOString();
-    const updatedIso = new Date(article.updatedAt).toISOString();
-
-    const publishedArticlesMap = new Map(publishedArticles.map((a) => [a.slug, a]));
-    const bodyContent = renderMarkdownHtml(article.content, article.title, articleProducts, amazonTag, publishedArticlesMap);
-    const relatedRows = publishedArticles
-      .filter((a) => a.id !== article.id)
-      .sort((a, b) => (b.category === article.category ? 1 : 0) - (a.category === article.category ? 1 : 0))
-      .slice(0, 4);
-    const serializedDetail = {
-      slug: article.slug,
-      article: toArticle(article, articleProducts.length),
-      products: articleProducts.map((p) => ({ ...toProduct(p), amazonUrl: withTag(p.amazonUrl, amazonTag) })),
-      related: relatedRows.map((a) => toArticle(a, counts.get(a.id) ?? 0)),
-    };
-
-    const mainHtml = `
-      <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li><a href="/category/${catSlug}/">${escapeHtml(article.category)}</a></li><li>/</li><li>${escapeHtml(article.title)}</li></ol></nav>
-      <article class="mt-4">
-        <h1 class="font-display text-4xl">${escapeHtml(article.title)}</h1>
-        <p class="mt-2 text-sm text-[var(--text-muted)]">Published ${escapeHtml(publishedIso.slice(0, 10))}${
-          updatedIso.slice(0, 10) !== publishedIso.slice(0, 10) ? ` · Updated ${escapeHtml(updatedIso.slice(0, 10))}` : ""
-        }</p>
-        ${article.excerpt ? `<p class="mt-3 text-lg">${escapeHtml(article.excerpt)}</p>` : ""}
-        <p class="mt-4 text-xs text-[var(--text-muted)]">${escapeHtml(disclosure)}</p>
-        <div class="article-body mt-6">${bodyContent}</div>
-        <p class="mt-8 text-xs leading-relaxed text-[var(--text-muted)]">
-          ${escapeHtml(disclosure)} <a href="/disclaimer/" class="underline underline-offset-2">Pricing &amp; product disclaimer</a>
-        </p>
-      </article>`;
-
-    const html = injectHeadAndBody(shell, {
-      title: article.title,
-      description: descText,
-      robots: "index, follow",
-      canonical,
-      ogType: "article",
-      ogImage: article.coverImageUrl || undefined,
-      publishedTime: publishedIso,
-      modifiedTime: updatedIso,
-      section: article.category,
-      jsonLd: [
-        {
-          id: "article",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "BlogPosting",
-            headline: article.title,
-            description: descText,
-            url: canonical,
-            mainEntityOfPage: canonical,
-            ...(article.coverImageUrl ? { image: [article.coverImageUrl] } : {}),
-            datePublished: publishedIso,
-            dateModified: updatedIso,
-            articleSection: article.category,
-            author: { "@type": "Organization", name: siteName, url: `${siteUrl}/` },
-            publisher: {
-              "@type": "Organization",
-              name: siteName,
-              url: `${siteUrl}/`,
-              logo: { "@type": "ImageObject", url: `${siteUrl}/favicon.png` },
-            },
-          },
-        },
-        {
-          id: "breadcrumbs",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
-              { "@type": "ListItem", position: 2, name: article.category, item: catUrl },
-              { "@type": "ListItem", position: 3, name: article.title, item: canonical },
-            ],
-          },
-        },
-      ],
-      bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: { ...baseInitialData, articleDetail: serializedDetail },
-    });
-    res.type("text/html").send(html);
-    return;
-  }
-
-  // 4. Category Archive: /category/:slug/
-  const categoryMatch = pathname.match(/^\/category\/([^/]+)\/$/);
-  if (categoryMatch) {
-    const rawSlug = decodeURIComponent(categoryMatch[1]!);
-    let catDef: CategoryDef | null = findCategoryBySlugOrName(rawSlug);
-    // Support any active DB article category even if not pre-listed in taxonomy.
-    if (!catDef) {
-      const matchedDbArticle = publishedArticles.find((a) => slugifyCategory(a.category) === rawSlug);
-      if (matchedDbArticle) {
-        catDef = {
-          name: matchedDbArticle.category,
-          slug: slugifyCategory(matchedDbArticle.category),
-          blurb: `Curated guides and Amazon recommendations in ${matchedDbArticle.category}.`,
-        };
-      }
-    }
-
-    if (!catDef) {
-      renderNotFound(res, shell, siteName, disclosure, siteUrl);
-      return;
-    }
-
-    const matchNames = matchingCategoryNames(catDef);
-    const matchingArticles = publishedArticles.filter((a) => matchNames.has(a.category.trim().toLowerCase()));
-    const canonical = `${siteUrl}/category/${catDef.slug}/`;
-    const isIndexable = matchingArticles.length > 0;
-    const robots = isIndexable ? "index, follow" : "noindex, follow";
-    if (!isIndexable) {
-      res.setHeader("X-Robots-Tag", "noindex, follow");
-    }
-
-    const parentGroup = parentGroupForCategory(catDef);
-    const breadcrumbItems = [
-      { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
-      ...(parentGroup && parentGroup.slug !== catDef.slug
-        ? [{ "@type": "ListItem", position: 2, name: parentGroup.name, item: `${siteUrl}/category/${parentGroup.slug}/` }]
-        : []),
-      {
-        "@type": "ListItem",
-        position: parentGroup && parentGroup.slug !== catDef.slug ? 3 : 2,
-        name: catDef.name,
-        item: canonical,
-      },
-    ];
-
-    const mainHtml = `
-      <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li>${escapeHtml(catDef.name)}</li></ol></nav>
-      <section class="mt-4">
-        <h1 class="font-display text-4xl">${escapeHtml(catDef.name)}</h1>
-        <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(catDef.blurb)}</p>
+      const mainHtml = `
+        <section class="border-b border-[var(--border)] py-12 text-center sm:py-16">
+          <h1 class="font-display mx-auto max-w-3xl text-[38px] leading-[1.08] text-[var(--text)] sm:text-5xl">Thoughtful Buying Guides &amp; Curated Amazon Finds</h1>
+          <p class="mx-auto mt-4 max-w-2xl text-lg leading-relaxed text-[var(--text-muted)]">${escapeHtml(tagline)}</p>
+          <div class="mt-7 flex flex-wrap items-center justify-center gap-3">
+            ${feat ? `<a href="/blog/${encodeURIComponent(feat.slug)}/" class="inline-flex min-h-[46px] items-center rounded-full bg-[var(--accent)] px-7 py-3 text-sm font-bold text-white">Read Featured Guide →</a>` : ""}
+            <a href="/blog/" class="inline-flex min-h-[46px] items-center rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-7 py-3 text-sm font-bold text-[var(--text)]">Browse All Guides</a>
+          </div>
+        </section>
         ${
-          matchingArticles.length > 0
-            ? `<ul class="mt-6 space-y-4">${matchingArticles
-                .map(
-                  (a) =>
-                    `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
-                )
-                .join("")}</ul>`
-            : `<p class="mt-6">Guides in ${escapeHtml(catDef.name)} are currently in preparation. Explore our <a href="/blog/">all buying guides</a> or <a href="/category/home-and-living/">Home &amp; Living</a>.</p>`
-        }
-      </section>`;
-
-    const html = injectHeadAndBody(shell, {
-      title: `${catDef.name} — Buying Guides & Finds`,
-      description: catDef.blurb,
-      robots,
-      canonical: isIndexable ? canonical : undefined,
-      jsonLd: [
-        {
-          id: "collection",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "CollectionPage",
-            name: catDef.name,
-            description: catDef.blurb,
-            url: canonical,
-          },
-        },
-        {
-          id: "breadcrumbs",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: breadcrumbItems,
-          },
-        },
-      ],
-      bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: baseInitialData,
-    });
-    res.type("text/html").send(html);
-    return;
-  }
-
-  // 5. Search Results: /search/ (always noindex, follow)
-  if (pathname === "/search/") {
-    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
-    const qLower = q.toLowerCase();
-    const matches = q
-      ? publishedArticles.filter(
-          (a) =>
-            a.title.toLowerCase().includes(qLower) ||
-            a.excerpt.toLowerCase().includes(qLower) ||
-            a.category.toLowerCase().includes(qLower) ||
-            a.tags.toLowerCase().includes(qLower),
-        )
-      : [];
-    res.setHeader("X-Robots-Tag", "noindex, follow");
-    const mainHtml = `
-      <section>
-        <h1 class="font-display text-4xl">${q ? `Search Results for "${escapeHtml(q)}"` : "Search Buying Guides"}</h1>
-        <form action="/search/" method="get" class="mt-4">
-          <label for="ssr-search">Search guides</label>
-          <input id="ssr-search" name="q" value="${escapeHtml(q)}" />
-          <button type="submit">Search</button>
-        </form>
-        ${
-          q
-            ? `<ul class="mt-6 space-y-3">${matches
-                .map((a) => `<li><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></li>`)
-                .join("")}</ul>`
+          feat
+            ? `<section class="mt-10" aria-labelledby="featured-heading">
+                <h2 id="featured-heading" class="font-display text-2xl sm:text-3xl">Featured Buying Guide</h2>
+                <article class="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+                  <div class="grid md:grid-cols-2">
+                    ${featuredCoverHtml}
+                    <div class="flex flex-col justify-center p-6 sm:p-8">
+                      <h3 class="mt-3 font-display text-3xl leading-tight sm:text-4xl"><a href="/blog/${encodeURIComponent(feat.slug)}/">${escapeHtml(feat.title)}</a></h3>
+                      ${feat.excerpt ? `<p class="mt-3 leading-relaxed text-[var(--text-muted)]">${escapeHtml(feat.excerpt)}</p>` : ""}
+                    </div>
+                  </div>
+                </article>
+              </section>`
             : ""
         }
-      </section>`;
+        ${
+          homePage.featuredProducts.length > 0
+            ? `<section class="mt-14" aria-labelledby="finds-heading">
+                <div class="flex flex-wrap items-baseline justify-between gap-3 border-b border-[var(--border)] pb-3">
+                  <div class="flex flex-wrap items-baseline gap-3">
+                    <h2 id="finds-heading" class="font-display text-2xl sm:text-3xl">Trending Amazon Finds</h2>
+                    <a href="/affiliate-disclosure/" class="text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline">Affiliate disclosure</a>
+                  </div>
+                </div>
+                <div class="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                  ${homePage.featuredProducts
+                    .slice(0, 3)
+                    .map((p, i) => {
+                      const visibility = i === 0 ? "flex" : i === 1 ? "hidden sm:flex" : "hidden lg:flex";
+                      return renderTrendingProductCardHtml(p, amazonTag, visibility);
+                    })
+                    .join("\n")}
+                </div>
+              </section>`
+            : ""
+        }
+        <section class="mt-10">
+          <h2>Latest Articles</h2>
+          <ul>${homePage.latestArticles
+            .map(
+              (a) =>
+                `<li><article><h3><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h3><p>${escapeHtml(a.excerpt)}</p></article></li>`,
+            )
+            .join("")}</ul>
+        </section>`;
+
+      const html = injectHeadAndBody(shell, {
+        title: siteName,
+        description: tagline,
+        robots: "index, follow",
+        canonical,
+        ogType: "website",
+        jsonLd: [
+          {
+            id: "website",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "WebSite",
+              name: siteName,
+              url: canonical,
+              description: tagline,
+              potentialAction: {
+                "@type": "SearchAction",
+                target: `${siteUrl}/search/?q={search_term_string}`,
+                "query-input": "required name=search_term_string",
+              },
+            },
+          },
+          {
+            id: "organization",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "Organization",
+              name: siteName,
+              url: canonical,
+              logo: `${siteUrl}/favicon.png`,
+            },
+          },
+        ],
+        bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
+        initialData: {
+          settings: serializedSettings,
+          activeCategories: homePage.activeCategories,
+          homePage,
+        },
+      });
+      res.type("text/html").send(html);
+      return;
+    }
+
+    // 2. Blog Archive: /blog/
+    if (pathname === "/blog/") {
+      const pageNum = parsePageParam(req.query.page);
+      const categoryFilter = typeof req.query.category === "string" ? req.query.category.trim() : "";
+      const archive = await fetchPagedPublicArticles(db, {
+        page: pageNum,
+        limit: BLOG_PAGE_SIZE,
+        category: categoryFilter || undefined,
+      });
+      const canonical = archive.page > 1 ? `${siteUrl}/blog/?page=${archive.page}` : `${siteUrl}/blog/`;
+      const descText =
+        "Browse all editorial buying guides, gift roundups, kitchen essentials, and curated Amazon recommendations from Celebrations Stuff.";
+      const mainHtml = `
+        <section>
+          <h1 class="font-display text-4xl">All Buying Guides &amp; Articles</h1>
+          <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(descText)}</p>
+          <ul class="mt-6 space-y-4">
+            ${archive.articles
+              .map(
+                (a) =>
+                  `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
+              )
+              .join("")}
+          </ul>
+          ${renderSsrPagination("/blog/", archive.page, archive.totalPages, categoryFilter ? { category: categoryFilter } : {})}
+        </section>`;
+      const html = injectHeadAndBody(shell, {
+        title: archive.page > 1 ? `Blog & All Buying Guides — Page ${archive.page}` : "Blog & All Buying Guides",
+        description: descText,
+        robots: categoryFilter ? "noindex, follow" : "index, follow",
+        canonical: categoryFilter ? undefined : canonical,
+        jsonLd: [
+          {
+            id: "collection",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "CollectionPage",
+              name: "Blog & All Buying Guides",
+              description: descText,
+              url: canonical,
+            },
+          },
+          {
+            id: "breadcrumbs",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "BreadcrumbList",
+              itemListElement: [
+                { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
+                { "@type": "ListItem", position: 2, name: "Blog", item: `${siteUrl}/blog/` },
+              ],
+            },
+          },
+        ],
+        bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
+        initialData: {
+          settings: serializedSettings,
+          activeCategories: archive.activeCategories,
+          archivePage: {
+            articles: archive.articles,
+            page: archive.page,
+            totalPages: archive.totalPages,
+            total: archive.total,
+            totalAll: archive.totalAll,
+            category: categoryFilter || "all",
+          },
+        },
+      });
+      res.type("text/html").send(html);
+      return;
+    }
+
+    // 3. Article Detail: /blog/:slug/
+    const blogArticleMatch = pathname.match(/^\/blog\/([^/]+)\/$/);
+    if (blogArticleMatch) {
+      const slug = decodeURIComponent(blogArticleMatch[1]!);
+      const detail = await fetchArticleDetailData(db, slug, amazonTag);
+      if (!detail) {
+        renderNotFound(res, shell, siteName, disclosure, siteUrl);
+        return;
+      }
+
+      const { article, products: articleProducts, related, popular, referencedArticles, activeCategories } = detail;
+      const canonical = `${siteUrl}/blog/${encodeURIComponent(article.slug)}/`;
+      const catObj = parentGroupForCategory({ name: article.category, slug: "", blurb: "" });
+      const catSlug =
+        catObj?.subcategories.find((s) => s.name.toLowerCase() === article.category.toLowerCase())?.slug ??
+        article.category
+          .toLowerCase()
+          .trim()
+          .replace(/&/g, "and")
+          .replace(/[^a-z0-9\s-]/g, "")
+          .replace(/\s+/g, "-")
+          .replace(/-+/g, "-");
+      const catUrl = `${siteUrl}/category/${catSlug}/`;
+      const descText = article.excerpt || plainText(article.content);
+      const publishedIso = article.createdAt;
+      const updatedIso = article.updatedAt;
+
+      const referencedMap = new Map(referencedArticles.map((a) => [a.slug, a]));
+      const bodyContent = renderMarkdownHtml(article.content, article.title, articleProducts, amazonTag, referencedMap);
+      const coverHtml = article.coverImageUrl
+        ? `<div class="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)]"><img src="${escapeHtml(article.coverImageUrl)}" alt="${escapeHtml(article.title)}" width="1200" height="675" loading="eager" fetchpriority="high" decoding="async" class="aspect-[16/9] w-full object-cover" /></div>`
+        : "";
+
+      const mainHtml = `
+        <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li><a href="/category/${catSlug}/">${escapeHtml(article.category)}</a></li><li>/</li><li>${escapeHtml(article.title)}</li></ol></nav>
+        <article class="mt-4">
+          <h1 class="font-display text-4xl">${escapeHtml(article.title)}</h1>
+          <p class="mt-2 text-sm text-[var(--text-muted)]">Published ${escapeHtml(publishedIso.slice(0, 10))}${
+            updatedIso.slice(0, 10) !== publishedIso.slice(0, 10) ? ` · Updated ${escapeHtml(updatedIso.slice(0, 10))}` : ""
+          }</p>
+          ${article.excerpt ? `<p class="mt-3 text-lg">${escapeHtml(article.excerpt)}</p>` : ""}
+          <p class="mt-4 text-xs text-[var(--text-muted)]">${escapeHtml(disclosure)}</p>
+          ${coverHtml}
+          <div class="article-body mt-6">${bodyContent}</div>
+          <p class="mt-8 text-xs leading-relaxed text-[var(--text-muted)]">
+            ${escapeHtml(disclosure)} <a href="/disclaimer/" class="underline underline-offset-2">Pricing &amp; product disclaimer</a>
+          </p>
+        </article>`;
+
+      const html = injectHeadAndBody(shell, {
+        title: article.title,
+        description: descText,
+        robots: "index, follow",
+        canonical,
+        ogType: "article",
+        ogImage: article.coverImageUrl || undefined,
+        publishedTime: publishedIso,
+        modifiedTime: updatedIso,
+        section: article.category,
+        jsonLd: [
+          {
+            id: "article",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "BlogPosting",
+              headline: article.title,
+              description: descText,
+              url: canonical,
+              mainEntityOfPage: canonical,
+              ...(article.coverImageUrl ? { image: [article.coverImageUrl] } : {}),
+              datePublished: publishedIso,
+              dateModified: updatedIso,
+              articleSection: article.category,
+              author: { "@type": "Organization", name: siteName, url: `${siteUrl}/` },
+              publisher: {
+                "@type": "Organization",
+                name: siteName,
+                url: `${siteUrl}/`,
+                logo: { "@type": "ImageObject", url: `${siteUrl}/favicon.png` },
+              },
+            },
+          },
+          {
+            id: "breadcrumbs",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "BreadcrumbList",
+              itemListElement: [
+                { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
+                { "@type": "ListItem", position: 2, name: article.category, item: catUrl },
+                { "@type": "ListItem", position: 3, name: article.title, item: canonical },
+              ],
+            },
+          },
+        ],
+        bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
+        initialData: {
+          settings: serializedSettings,
+          activeCategories,
+          articleDetail: {
+            slug: article.slug,
+            article,
+            products: articleProducts,
+            related,
+            popular,
+            referencedArticles,
+          },
+        },
+      });
+      res.type("text/html").send(html);
+      return;
+    }
+
+    // 4. Category Archive: /category/:slug/
+    const categoryMatch = pathname.match(/^\/category\/([^/]+)\/$/);
+    if (categoryMatch) {
+      const rawSlug = decodeURIComponent(categoryMatch[1]!);
+      const pageNum = parsePageParam(req.query.page);
+      const catResult = await fetchPagedPublicArticles(db, {
+        categorySlug: rawSlug,
+        page: pageNum,
+        limit: CATEGORY_PAGE_SIZE,
+      });
+
+      if (!catResult.catDef) {
+        renderNotFound(res, shell, siteName, disclosure, siteUrl);
+        return;
+      }
+
+      const catDef: CategoryDef = catResult.catDef;
+      const baseCanonical = `${siteUrl}/category/${catDef.slug}/`;
+      const canonical = catResult.page > 1 ? `${baseCanonical}?page=${catResult.page}` : baseCanonical;
+      const isIndexable = catResult.total > 0;
+      const robots = isIndexable ? "index, follow" : "noindex, follow";
+      if (!isIndexable) {
+        res.setHeader("X-Robots-Tag", "noindex, follow");
+      }
+
+      const parentGroup = parentGroupForCategory(catDef);
+      const breadcrumbItems = [
+        { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
+        ...(parentGroup && parentGroup.slug !== catDef.slug
+          ? [{ "@type": "ListItem", position: 2, name: parentGroup.name, item: `${siteUrl}/category/${parentGroup.slug}/` }]
+          : []),
+        {
+          "@type": "ListItem",
+          position: parentGroup && parentGroup.slug !== catDef.slug ? 3 : 2,
+          name: catDef.name,
+          item: baseCanonical,
+        },
+      ];
+
+      const mainHtml = `
+        <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li>${escapeHtml(catDef.name)}</li></ol></nav>
+        <section class="mt-4">
+          <h1 class="font-display text-4xl">${escapeHtml(catDef.name)}</h1>
+          <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(catDef.blurb)}</p>
+          ${
+            catResult.articles.length > 0
+              ? `<ul class="mt-6 space-y-4">${catResult.articles
+                  .map(
+                    (a) =>
+                      `<li><article><h2><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></h2><p>${escapeHtml(a.excerpt)}</p></article></li>`,
+                  )
+                  .join("")}</ul>
+                ${renderSsrPagination(`/category/${catDef.slug}/`, catResult.page, catResult.totalPages)}`
+              : `<p class="mt-6">Guides in ${escapeHtml(catDef.name)} are currently in preparation. Explore our <a href="/blog/">all buying guides</a> or <a href="/category/home-and-living/">Home &amp; Living</a>.</p>`
+          }
+        </section>`;
+
+      const html = injectHeadAndBody(shell, {
+        title: catResult.page > 1 ? `${catDef.name} — Page ${catResult.page} — Buying Guides & Finds` : `${catDef.name} — Buying Guides & Finds`,
+        description: catDef.blurb,
+        robots,
+        canonical: isIndexable ? canonical : undefined,
+        jsonLd: [
+          {
+            id: "collection",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "CollectionPage",
+              name: catDef.name,
+              description: catDef.blurb,
+              url: baseCanonical,
+            },
+          },
+          {
+            id: "breadcrumbs",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "BreadcrumbList",
+              itemListElement: breadcrumbItems,
+            },
+          },
+        ],
+        bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
+        initialData: {
+          settings: serializedSettings,
+          activeCategories: catResult.activeCategories,
+          categoryPage: {
+            slug: catDef.slug,
+            catDef,
+            articles: catResult.articles,
+            page: catResult.page,
+            totalPages: catResult.totalPages,
+            total: catResult.total,
+          },
+        },
+      });
+      res.type("text/html").send(html);
+      return;
+    }
+
+    // 5. Search Results: /search/ (always noindex, follow)
+    if (pathname === "/search/") {
+      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      const searchResult = await fetchPagedPublicArticles(db, {
+        search: q || undefined,
+        page: 1,
+        limit: q ? 100 : 24,
+      });
+      res.setHeader("X-Robots-Tag", "noindex, follow");
+      const mainHtml = `
+        <section>
+          <h1 class="font-display text-4xl">${q ? `Search Results for "${escapeHtml(q)}"` : "Search Buying Guides"}</h1>
+          <form action="/search/" method="get" class="mt-4">
+            <label for="ssr-search">Search guides</label>
+            <input id="ssr-search" name="q" value="${escapeHtml(q)}" />
+            <button type="submit">Search</button>
+          </form>
+          ${
+            q
+              ? `<ul class="mt-6 space-y-3">${searchResult.articles
+                  .map((a) => `<li><a href="/blog/${encodeURIComponent(a.slug)}/">${escapeHtml(a.title)}</a></li>`)
+                  .join("")}</ul>`
+              : ""
+          }
+        </section>`;
+      const html = injectHeadAndBody(shell, {
+        title: q ? `Search: ${q}` : "Search Guides",
+        description: "Search Celebrations Stuff buying guides and curated Amazon finds.",
+        robots: "noindex, follow",
+        bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
+        initialData: {
+          settings: serializedSettings,
+          activeCategories: searchResult.activeCategories,
+          searchPage: {
+            query: q,
+            articles: searchResult.articles,
+            total: searchResult.total,
+          },
+        },
+      });
+      res.type("text/html").send(html);
+      return;
+    }
+
+    // 6. Contact Us: /contact/
+    if (pathname === "/contact/") {
+      const { activeCategories } = await getPublishedCategoryStats(db);
+      const canonical = `${siteUrl}/contact/`;
+      const descText =
+        "Contact the Celebrations Stuff editorial team with questions about a guide, product suggestion, or site feedback.";
+      const mainHtml = `
+        <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li>Contact Us</li></ol></nav>
+        <section class="mt-4">
+          <h1 class="font-display text-4xl">Contact Us</h1>
+          <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(descText)}</p>
+        </section>`;
+      const html = injectHeadAndBody(shell, {
+        title: "Contact Us",
+        description: descText,
+        robots: "index, follow",
+        canonical,
+        jsonLd: [
+          {
+            id: "page",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "ContactPage",
+              name: "Contact Us",
+              description: descText,
+              url: canonical,
+            },
+          },
+          {
+            id: "breadcrumbs",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "BreadcrumbList",
+              itemListElement: [
+                { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
+                { "@type": "ListItem", position: 2, name: "Contact Us", item: canonical },
+              ],
+            },
+          },
+        ],
+        bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
+        initialData: { settings: serializedSettings, activeCategories },
+      });
+      res.type("text/html").send(html);
+      return;
+    }
+
+    // 7. Static Editorial / Legal Pages
+    const staticSlug = pathname.replace(/^\/|\/$/g, "") as keyof typeof STATIC_PAGE_DATA;
+    if (staticSlug in STATIC_PAGE_DATA) {
+      const { activeCategories } = await getPublishedCategoryStats(db);
+      const page = STATIC_PAGE_DATA[staticSlug];
+      const canonical = `${siteUrl}/${staticSlug}/`;
+      const schemaType = staticSlug === "about" ? "AboutPage" : "WebPage";
+      const mainHtml = `
+        <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li>${escapeHtml(page.metaTitle)}</li></ol></nav>
+        <article class="mt-4">
+          <h1 class="font-display text-4xl">${escapeHtml(page.title)}</h1>
+          <p class="mt-3 text-lg text-[var(--text-muted)]">${escapeHtml(page.intro)}</p>
+          ${page.sections
+            .map(
+              (s) =>
+                `<section class="mt-6"><h2>${escapeHtml(s.heading)}</h2>${s.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}</section>`,
+            )
+            .join("")}
+        </article>`;
+
+      const html = injectHeadAndBody(shell, {
+        title: page.metaTitle,
+        description: page.metaDescription,
+        robots: "index, follow",
+        canonical,
+        jsonLd: [
+          {
+            id: "page",
+            data: {
+              "@context": "https://schema.org",
+              "@type": schemaType,
+              name: page.title,
+              description: page.metaDescription,
+              url: canonical,
+            },
+          },
+          {
+            id: "breadcrumbs",
+            data: {
+              "@context": "https://schema.org",
+              "@type": "BreadcrumbList",
+              itemListElement: [
+                { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
+                { "@type": "ListItem", position: 2, name: page.metaTitle, item: canonical },
+              ],
+            },
+          },
+        ],
+        bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
+        initialData: { settings: serializedSettings, activeCategories },
+      });
+      res.type("text/html").send(html);
+      return;
+    }
+
+    // 8. Anything else -> genuine HTTP 404!
+    renderNotFound(res, shell, siteName, disclosure, siteUrl);
+  } catch (err) {
+    log("error", "ssr render failed", { path: pathname, error: String(err) });
     const html = injectHeadAndBody(shell, {
-      title: q ? `Search: ${q}` : "Search Guides",
-      description: "Search Celebrations Stuff buying guides and curated Amazon finds.",
+      title: "Celebrations Stuff",
+      description: "Thoughtful gift guides, verified Amazon picks, and celebration ideas.",
       robots: "noindex, follow",
-      bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: baseInitialData,
+      bodyHtml: `<main class="mx-auto max-w-4xl px-4 py-16"><h1>Celebrations Stuff</h1><p>Loading editorial content…</p></main>`,
     });
-    res.type("text/html").send(html);
-    return;
+    res.status(503).type("text/html").send(html);
   }
-
-  // 6. Contact Us: /contact/
-  if (pathname === "/contact/") {
-    const canonical = `${siteUrl}/contact/`;
-    const descText =
-      "Contact the Celebrations Stuff editorial team with questions about a guide, product suggestion, or site feedback.";
-    const mainHtml = `
-      <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li>Contact Us</li></ol></nav>
-      <section class="mt-4">
-        <h1 class="font-display text-4xl">Contact Us</h1>
-        <p class="mt-3 text-[var(--text-muted)]">${escapeHtml(descText)}</p>
-      </section>`;
-    const html = injectHeadAndBody(shell, {
-      title: "Contact Us",
-      description: descText,
-      robots: "index, follow",
-      canonical,
-      jsonLd: [
-        {
-          id: "page",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "ContactPage",
-            name: "Contact Us",
-            description: descText,
-            url: canonical,
-          },
-        },
-        {
-          id: "breadcrumbs",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
-              { "@type": "ListItem", position: 2, name: "Contact Us", item: canonical },
-            ],
-          },
-        },
-      ],
-      bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: baseInitialData,
-    });
-    res.type("text/html").send(html);
-    return;
-  }
-
-  // 7. Static Editorial / Legal Pages
-  const staticSlug = pathname.replace(/^\/|\/$/g, "") as keyof typeof STATIC_PAGE_DATA;
-  if (staticSlug in STATIC_PAGE_DATA) {
-    const page = STATIC_PAGE_DATA[staticSlug];
-    const canonical = `${siteUrl}/${staticSlug}/`;
-    const schemaType = staticSlug === "about" ? "AboutPage" : "WebPage";
-    const mainHtml = `
-      <nav aria-label="Breadcrumb"><ol class="flex gap-2 text-sm"><li><a href="/">Home</a></li><li>/</li><li>${escapeHtml(page.metaTitle)}</li></ol></nav>
-      <article class="mt-4">
-        <h1 class="font-display text-4xl">${escapeHtml(page.title)}</h1>
-        <p class="mt-3 text-lg text-[var(--text-muted)]">${escapeHtml(page.intro)}</p>
-        ${page.sections
-          .map(
-            (s) =>
-              `<section class="mt-6"><h2>${escapeHtml(s.heading)}</h2>${s.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}</section>`,
-          )
-          .join("")}
-      </article>`;
-
-    const html = injectHeadAndBody(shell, {
-      title: page.metaTitle,
-      description: page.metaDescription,
-      robots: "index, follow",
-      canonical,
-      jsonLd: [
-        {
-          id: "page",
-          data: {
-            "@context": "https://schema.org",
-            "@type": schemaType,
-            name: page.title,
-            description: page.metaDescription,
-            url: canonical,
-          },
-        },
-        {
-          id: "breadcrumbs",
-          data: {
-            "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              { "@type": "ListItem", position: 1, name: "Home", item: `${siteUrl}/` },
-              { "@type": "ListItem", position: 2, name: page.metaTitle, item: canonical },
-            ],
-          },
-        },
-      ],
-      bodyHtml: ssrShellLayout(siteName, disclosure, mainHtml),
-      initialData: baseInitialData,
-    });
-    res.type("text/html").send(html);
-    return;
-  }
-
-  // 8. Anything else -> genuine HTTP 404!
-  renderNotFound(res, shell, siteName, disclosure, siteUrl);
 }
 
 function renderNotFound(

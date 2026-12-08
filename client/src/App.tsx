@@ -1,6 +1,6 @@
 import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type AnchorHTMLAttributes } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, ApiError, type ApiResponse, type FeaturedProduct } from "./api";
+import { api, ApiError, type ApiResponse, type Article, type ArticleSummary, type FeaturedProduct, type HomeDataResponse } from "./api";
 import {
   articleJsonLd,
   breadcrumbJsonLd,
@@ -17,17 +17,15 @@ import {
   articleHref,
   categoryHref,
   findCategoryBySlugOrName,
-  matchingCategoryNames,
   parentGroupForCategory,
   slugifyCategory,
   type CategoryDef,
 } from "./taxonomy";
-import { formatDate, parseArticleSections, readTime, responsiveImageProps, slugToTitleFallback, withTag, type FaqItem } from "./utils";
+import { articleReadTime, formatDate, parseArticleSections, readTime, responsiveImageProps, slugToTitleFallback, withTag, type FaqItem } from "./utils";
 import logoUrl from "./assets/logo.png";
 
 const AdminPanel = lazy(() => import("./AdminPanel"));
 
-type Article = ApiResponse<typeof api, "listPublicArticles">["articles"][number];
 type Product = ApiResponse<typeof api, "getArticle">["products"][number];
 type Settings = ApiResponse<typeof api, "getSettings">["settings"];
 
@@ -41,9 +39,9 @@ type StaticPageKey =
 
 type RouteState =
   | { kind: "home" }
-  | { kind: "blog" }
+  | { kind: "blog"; page: number; category: string }
   | { kind: "article"; slug: string }
-  | { kind: "category"; slug: string }
+  | { kind: "category"; slug: string; page: number }
   | { kind: "search"; query: string }
   | { kind: "page"; page: StaticPageKey }
   | { kind: "admin"; mode: "login" | "dashboard" }
@@ -214,7 +212,14 @@ function parseLocation(): RouteState {
   const params = new URLSearchParams(window.location.search);
 
   if (path === "/") return { kind: "home" };
-  if (path === "/blog/" || path === "/blog") return { kind: "blog" };
+  if (path === "/blog/" || path === "/blog") {
+    const rawPage = Number.parseInt(params.get("page") ?? "1", 10);
+    return {
+      kind: "blog",
+      page: Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1,
+      category: params.get("category")?.trim() || "all",
+    };
+  }
   if (path === "/search/" || path === "/search") {
     return { kind: "search", query: params.get("q") ?? "" };
   }
@@ -234,10 +239,12 @@ function parseLocation(): RouteState {
   }
   const categoryMatch = path.match(/^\/category\/([^/]+)\/?$/);
   if (categoryMatch) {
+    const rawPage = Number.parseInt(params.get("page") ?? "1", 10);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
     try {
-      return { kind: "category", slug: decodeURIComponent(categoryMatch[1]!) };
+      return { kind: "category", slug: decodeURIComponent(categoryMatch[1]!), page };
     } catch {
-      return { kind: "category", slug: categoryMatch[1]! };
+      return { kind: "category", slug: categoryMatch[1]!, page };
     }
   }
   const cleanStatic = path.replace(/^\/|\/$/g, "");
@@ -274,7 +281,7 @@ function TextWithInternalLinks({
   onNavigate,
 }: {
   text: string;
-  articlesMap: Map<string, Article>;
+  articlesMap: Map<string, ArticleSummary>;
   onNavigate: (href: string) => void;
 }) {
   const regex = /https?:\/\/(?:www\.)?celebrationsstuff\.com\/blog\/([a-z0-9-]+)\/?/gi;
@@ -283,7 +290,7 @@ function TextWithInternalLinks({
   }
   regex.lastIndex = 0;
 
-  const parts: (string | { slug: string; target?: Article })[] = [];
+  const parts: (string | { slug: string; target?: ArticleSummary })[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -371,7 +378,7 @@ function RelatedGuidesGrid({
   onNavigate,
 }: {
   slugs: string[];
-  articlesMap: Map<string, Article>;
+  articlesMap: Map<string, ArticleSummary>;
   onNavigate: (href: string) => void;
 }) {
   if (!slugs || slugs.length === 0) return null;
@@ -419,7 +426,7 @@ function ArticleContentWithInlineProducts({
   article: Article;
   products: Product[];
   settings: Settings;
-  allArticles?: Article[];
+  allArticles?: ArticleSummary[];
   onNavigate: (href: string) => void;
 }) {
   const { sections, unassigned } = useMemo(
@@ -612,7 +619,7 @@ function CoverImage({
   height = 750,
   sizes = "(max-width: 768px) 100vw, 400px",
 }: {
-  article: Article;
+  article: ArticleSummary;
   className?: string;
   eager?: boolean;
   width?: number;
@@ -762,12 +769,17 @@ function InlineProductCard({
   );
 }
 
-function ArticleCard({ article, onNavigate }: { article: Article; onNavigate: (href: string) => void }) {
+function ArticleCard({ article, onNavigate }: { article: ArticleSummary; onNavigate: (href: string) => void }) {
   const href = articleHref(article.slug);
   const catLink = categoryHref(article.category);
   return (
     <article className="group flex flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-elevated)]">
-      <AppLink href={href} onNavigate={onNavigate} className="block overflow-hidden bg-[var(--surface-alt)]">
+      <AppLink
+        href={href}
+        onNavigate={onNavigate}
+        aria-label={article.title}
+        className="block overflow-hidden bg-[var(--surface-alt)]"
+      >
         <CoverImage
           article={article}
           className="aspect-[16/10] w-full transition duration-300 group-hover:scale-[1.02]"
@@ -801,7 +813,7 @@ function ArticleCard({ article, onNavigate }: { article: Article; onNavigate: (h
         )}
         <div className="mt-auto flex items-center justify-between gap-3 pt-4 text-xs text-[var(--text-muted)]">
           <span>
-            {readTime(article.content)} min read
+            {articleReadTime(article)} min read
             {article.productCount > 0
               ? ` · ${article.productCount} pick${article.productCount === 1 ? "" : "s"}`
               : ""}
@@ -819,7 +831,7 @@ function ArticleCard({ article, onNavigate }: { article: Article; onNavigate: (h
   );
 }
 
-function SidebarArticleRow({ article, onNavigate }: { article: Article; onNavigate: (href: string) => void }) {
+function SidebarArticleRow({ article, onNavigate }: { article: ArticleSummary; onNavigate: (href: string) => void }) {
   const href = articleHref(article.slug);
   return (
     <AppLink href={href} onNavigate={onNavigate} className="group flex items-start gap-3 py-3">
@@ -847,46 +859,77 @@ function Pagination({
   page,
   totalPages,
   onChange,
+  buildHref,
+  onNavigate,
   label,
 }: {
   page: number;
   totalPages: number;
   onChange: (page: number) => void;
+  buildHref?: (page: number) => string;
+  onNavigate?: (href: string) => void;
   label: string;
 }) {
   if (totalPages <= 1) return null;
   const btnCls =
-    "min-w-[44px] rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-semibold text-[var(--text)] transition hover:border-[var(--accent)] disabled:opacity-40";
+    "inline-flex min-h-[40px] min-w-[44px] items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-semibold text-[var(--text)] transition hover:border-[var(--accent)] disabled:opacity-40";
+  const renderControl = (targetPage: number, content: string, isCurrent = false, rel?: string) => {
+    const cls = isCurrent
+      ? "inline-flex min-h-[40px] min-w-[44px] items-center justify-center rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white"
+      : btnCls;
+    if (buildHref && onNavigate) {
+      return (
+        <AppLink
+          key={`p-${targetPage}-${content}`}
+          href={buildHref(targetPage)}
+          rel={rel}
+          onNavigate={onNavigate}
+          aria-current={isCurrent ? "page" : undefined}
+          aria-label={`Page ${targetPage}`}
+          className={cls}
+        >
+          {content}
+        </AppLink>
+      );
+    }
+    return (
+      <button
+        key={`p-${targetPage}-${content}`}
+        type="button"
+        onClick={() => onChange(targetPage)}
+        aria-current={isCurrent ? "page" : undefined}
+        aria-label={`Page ${targetPage}`}
+        className={cls}
+      >
+        {content}
+      </button>
+    );
+  };
   return (
     <nav className="mt-8 flex flex-wrap items-center justify-center gap-2" aria-label={label}>
-      <button type="button" disabled={page <= 1} onClick={() => onChange(page - 1)} className={btnCls}>
-        ← Prev
-      </button>
+      {page > 1 ? (
+        renderControl(page - 1, "← Prev", false, "prev")
+      ) : (
+        <button type="button" disabled className={btnCls}>
+          ← Prev
+        </button>
+      )}
       {pageNumbers(page, totalPages).map((p, i) =>
         p === "ellipsis" ? (
           <span key={`e-${i}`} className="px-1 text-[var(--text-muted)]" aria-hidden="true">
             …
           </span>
         ) : (
-          <button
-            key={p}
-            type="button"
-            onClick={() => onChange(p)}
-            aria-current={p === page ? "page" : undefined}
-            aria-label={`Page ${p}`}
-            className={
-              p === page
-                ? "min-w-[44px] rounded-full bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white"
-                : btnCls
-            }
-          >
-            {p}
-          </button>
+          renderControl(p, String(p), p === page)
         ),
       )}
-      <button type="button" disabled={page >= totalPages} onClick={() => onChange(page + 1)} className={btnCls}>
-        Next →
-      </button>
+      {page < totalPages ? (
+        renderControl(page + 1, "Next →", false, "next")
+      ) : (
+        <button type="button" disabled className={btnCls}>
+          Next →
+        </button>
+      )}
       <span className="w-full text-center text-xs text-[var(--text-muted)] sm:w-auto sm:text-left">
         Page {page} of {totalPages}
       </span>
@@ -1347,27 +1390,69 @@ function usePrefersReducedMotion(): boolean {
 }
 
 function TrendingProductsCarousel({
-  products,
+  initialProducts,
+  totalProducts,
   tag,
   onNavigate,
 }: {
-  products: FeaturedProduct[];
+  initialProducts: FeaturedProduct[];
+  totalProducts?: number;
   tag: string;
   onNavigate: (href: string) => void;
 }) {
   const pageSize = useResponsivePageSize();
   const reducedMotion = usePrefersReducedMotion();
 
-  // Partition products into slides (groups of pageSize)
-  const slides = useMemo(() => {
-    const list: FeaturedProduct[][] = [];
-    for (let i = 0; i < products.length; i += pageSize) {
-      list.push(products.slice(i, i + pageSize));
+  const effectiveTotal = Math.max(initialProducts.length, totalProducts ?? initialProducts.length);
+  const [totalCount, setTotalCount] = useState(effectiveTotal);
+  const [itemsByIndex, setItemsByIndex] = useState<Array<FeaturedProduct | undefined>>(() => {
+    const arr = new Array<FeaturedProduct | undefined>(effectiveTotal);
+    const seen = new Set<string>();
+    for (let i = 0; i < initialProducts.length; i++) {
+      const p = initialProducts[i]!;
+      const k = p.asin || String(p.id);
+      if (!seen.has(k)) {
+        seen.add(k);
+        arr[i] = p;
+      }
     }
-    return list;
-  }, [products, pageSize]);
+    return arr;
+  });
 
-  const totalPages = slides.length;
+  // Sync if initialProducts prop changes (e.g. route reload / query invalidation)
+  useEffect(() => {
+    const nextTotal = Math.max(initialProducts.length, totalProducts ?? initialProducts.length);
+    setTotalCount(nextTotal);
+    setItemsByIndex((prev) => {
+      const next = new Array<FeaturedProduct | undefined>(nextTotal);
+      for (let i = 0; i < Math.min(prev.length, nextTotal); i++) {
+        next[i] = prev[i];
+      }
+      const seen = new Set<string>();
+      for (const p of next) {
+        if (p) seen.add(p.asin || String(p.id));
+      }
+      for (let i = 0; i < initialProducts.length; i++) {
+        const p = initialProducts[i]!;
+        const k = p.asin || String(p.id);
+        if (!next[i] && !seen.has(k)) {
+          seen.add(k);
+          next[i] = p;
+        }
+      }
+      return next;
+    });
+  }, [initialProducts, totalProducts]);
+
+  const itemsRef = useRef(itemsByIndex);
+  itemsRef.current = itemsByIndex;
+
+  const [loadingSlide, setLoadingSlide] = useState<number | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 
   // Track index:
   // When totalPages > 1:
@@ -1389,6 +1474,12 @@ function TrendingProductsCarousel({
 
   // Action counter to restart the 5-second countdown on manual interaction
   const [resetKey, setResetKey] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   // Tab visibility listener
   useEffect(() => {
@@ -1414,10 +1505,82 @@ function TrendingProductsCarousel({
     return Math.max(0, Math.min(totalPages - 1, trackIndex - 1));
   }, [trackIndex, totalPages]);
 
+  const ensureSlideLoaded = useCallback(
+    (slideIdx: number) => {
+      const start = slideIdx * pageSize;
+      const end = Math.min(totalCount, start + pageSize);
+      let missing = false;
+      for (let i = start; i < end; i++) {
+        if (!itemsRef.current[i]) {
+          missing = true;
+          break;
+        }
+      }
+      if (!missing) {
+        setBatchError(null);
+        return;
+      }
+
+      const batchLimit = 12;
+      const batchOffset = Math.floor(start / batchLimit) * batchLimit;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const seq = ++requestSeqRef.current;
+
+      setLoadingSlide(slideIdx);
+      setBatchError(null);
+
+      api
+        .getFeaturedProducts({ offset: batchOffset, limit: batchLimit }, { signal: controller.signal })
+        .then((res) => {
+          if (requestSeqRef.current !== seq) return;
+          const serverTotal = typeof res.total === "number" ? res.total : totalCount;
+          if (serverTotal !== totalCount) setTotalCount(serverTotal);
+
+          setItemsByIndex((prev) => {
+            const next = new Array<FeaturedProduct | undefined>(Math.max(prev.length, serverTotal));
+            for (let i = 0; i < prev.length; i++) next[i] = prev[i];
+            const seen = new Set<string>();
+            for (let i = 0; i < next.length; i++) {
+              const existing = next[i];
+              if (existing && (i < batchOffset || i >= batchOffset + res.products.length)) {
+                seen.add(existing.asin || String(existing.id));
+              }
+            }
+            for (let i = 0; i < res.products.length; i++) {
+              const item = res.products[i]!;
+              const k = item.asin || String(item.id);
+              if (!seen.has(k)) {
+                seen.add(k);
+                next[batchOffset + i] = item;
+              }
+            }
+            return next;
+          });
+          setLoadingSlide(null);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || requestSeqRef.current !== seq) return;
+          setLoadingSlide(null);
+          setBatchError(err instanceof Error ? err.message : "Could not load products");
+        });
+    },
+    [pageSize, totalCount],
+  );
+
+  // Ensure current displayPage is loaded when navigating/wrapping
+  useEffect(() => {
+    ensureSlideLoaded(displayPage);
+  }, [displayPage, ensureSlideLoaded]);
+
   // Advance to next slide
   const handleNext = useCallback(() => {
     if (totalPages <= 1) return;
     if (isAnimatingRef.current) return;
+
+    const nextDisplay = (displayPage + 1) % totalPages;
+    ensureSlideLoaded(nextDisplay);
 
     if (reducedMotion) {
       setWithTransition(false);
@@ -1430,12 +1593,15 @@ function TrendingProductsCarousel({
     setWithTransition(true);
     setTrackIndex((prev) => prev + 1);
     setResetKey((k) => k + 1);
-  }, [totalPages, reducedMotion]);
+  }, [totalPages, reducedMotion, displayPage, ensureSlideLoaded]);
 
   // Move to previous slide
   const handlePrev = useCallback(() => {
     if (totalPages <= 1) return;
     if (isAnimatingRef.current) return;
+
+    const prevDisplay = (displayPage - 1 + totalPages) % totalPages;
+    ensureSlideLoaded(prevDisplay);
 
     if (reducedMotion) {
       setWithTransition(false);
@@ -1448,7 +1614,7 @@ function TrendingProductsCarousel({
     setWithTransition(true);
     setTrackIndex((prev) => prev - 1);
     setResetKey((k) => k + 1);
-  }, [totalPages, reducedMotion]);
+  }, [totalPages, reducedMotion, displayPage, ensureSlideLoaded]);
 
   // Handle transition end for seamless infinite looping
   const handleTransitionEnd = useCallback(
@@ -1456,11 +1622,9 @@ function TrendingProductsCarousel({
       if (e.target !== e.currentTarget) return;
 
       if (trackIndex === totalPages + 1) {
-        // Slid into Clone of First Slide -> snap silently to real First Slide (index 1)
         setWithTransition(false);
         setTrackIndex(1);
       } else if (trackIndex === 0) {
-        // Slid into Clone of Last Slide -> snap silently to real Last Slide (index totalPages)
         setWithTransition(false);
         setTrackIndex(totalPages);
       } else {
@@ -1485,7 +1649,6 @@ function TrendingProductsCarousel({
 
   // 5-second automatic sliding timer
   useEffect(() => {
-    // Requirements: Pause on hover, pause on focus, pause on inactive tab
     if (isHovered || isFocused || !isTabActive || totalPages <= 1) {
       return;
     }
@@ -1508,20 +1671,22 @@ function TrendingProductsCarousel({
     }
   };
 
-  // Build items in track: [Clone of Last, Slide 0, Slide 1, ..., Slide M-1, Clone of First]
-  const trackSlides = useMemo(() => {
+  // Build lightweight slide metadata slots; render full cards only for nearby slides to keep DOM lean
+  const slideIndices = useMemo(() => {
     if (totalPages === 0) return [];
-    if (totalPages === 1) {
-      return [{ slide: slides[0]!, key: "slide-0", isClone: false }];
-    }
-    const lastSlide = slides[totalPages - 1]!;
-    const firstSlide = slides[0]!;
+    if (totalPages === 1) return [{ idx: 0, key: "slide-0", isClone: false }];
     return [
-      { slide: lastSlide, key: "clone-last", isClone: true },
-      ...slides.map((s, idx) => ({ slide: s, key: `slide-${idx}`, isClone: false })),
-      { slide: firstSlide, key: "clone-first", isClone: true },
+      { idx: totalPages - 1, key: "clone-last", isClone: true },
+      ...Array.from({ length: totalPages }, (_, idx) => ({ idx, key: `slide-${idx}`, isClone: false })),
+      { idx: 0, key: "clone-first", isClone: true },
     ];
-  }, [slides, totalPages]);
+  }, [totalPages]);
+
+  const shouldRenderSlideContent = (slideIdx: number) => {
+    if (totalPages <= 3) return true;
+    const dist = Math.abs(slideIdx - displayPage);
+    return dist <= 1 || slideIdx === 0 || slideIdx === totalPages - 1;
+  };
 
   return (
     <section
@@ -1589,20 +1754,51 @@ function TrendingProductsCarousel({
           }}
           onTransitionEnd={handleTransitionEnd}
         >
-          {trackSlides.map((item) => (
-            <div key={item.key} className="w-full shrink-0 flex-none">
-              <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                {item.slide.map((p) => (
-                  <TrendingProductCard
-                    key={item.isClone ? `${item.key}-${p.id}` : p.id}
-                    product={p}
-                    tag={tag}
-                    onNavigate={onNavigate}
-                  />
-                ))}
+          {slideIndices.map((slot) => {
+            const start = slot.idx * pageSize;
+            const end = Math.min(totalCount, start + pageSize);
+            const slice = itemsByIndex.slice(start, end).filter((x): x is FeaturedProduct => Boolean(x));
+            const renderFull = shouldRenderSlideContent(slot.idx);
+
+            return (
+              <div key={slot.key} className="w-full shrink-0 flex-none">
+                {!renderFull ? (
+                  <div className="min-h-[420px]" aria-hidden="true" />
+                ) : slice.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                    {slice.map((p) => (
+                      <TrendingProductCard
+                        key={slot.isClone ? `${slot.key}-${p.id}` : p.id}
+                        product={p}
+                        tag={tag}
+                        onNavigate={onNavigate}
+                      />
+                    ))}
+                  </div>
+                ) : batchError && loadingSlide !== slot.idx ? (
+                  <div className="flex min-h-[380px] flex-col items-center justify-center rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6 text-center">
+                    <p className="text-sm text-[var(--text-muted)]">Could not load trending products right now.</p>
+                    <button
+                      type="button"
+                      onClick={() => ensureSlideLoaded(slot.idx)}
+                      className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-bold text-white"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3" aria-busy="true">
+                    {Array.from({ length: Math.max(1, end - start) }, (_, i) => (
+                      <div
+                        key={i}
+                        className="h-[460px] animate-pulse rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)]"
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </section>
@@ -1611,16 +1807,14 @@ function TrendingProductsCarousel({
 
 function HomeView({
   settings,
-  articles,
-  featuredProducts,
+  homeData,
   loading,
   error,
   onRetry,
   onNavigate,
 }: {
   settings: Settings;
-  articles: Article[];
-  featuredProducts: FeaturedProduct[];
+  homeData?: HomeDataResponse;
   loading: boolean;
   error: boolean;
   onRetry: () => void;
@@ -1628,21 +1822,21 @@ function HomeView({
 }) {
   const [searchInput, setSearchInput] = useState("");
 
-  const featuredArticle = articles.find((a) => a.featured) ?? articles[0] ?? null;
-  const latestArticles = featuredArticle ? articles.filter((a) => a.id !== featuredArticle.id).slice(0, 6) : articles.slice(0, 6);
-
-  const homeLivingGroup = PRIMARY_TAXONOMY.find((g) => g.slug === "home-and-living")!;
-  const homeLivingNames = matchingCategoryNames({ name: homeLivingGroup.name, slug: homeLivingGroup.slug, blurb: homeLivingGroup.blurb });
-  const homeLivingArticles = articles.filter((a) => homeLivingNames.has(a.category.trim().toLowerCase()));
+  const featuredArticle = homeData?.featuredArticle ?? null;
+  const latestArticles = homeData?.latestArticles ?? [];
+  const homeLivingArticles = homeData?.homeLivingArticles ?? [];
+  const featuredProducts = homeData?.featuredProducts ?? [];
+  const totalArticles = homeData?.totalArticles ?? 0;
 
   const categoryCounts = useMemo(() => {
     const map = new Map<string, number>();
-    for (const group of PRIMARY_TAXONOMY) {
-      const names = matchingCategoryNames({ name: group.name, slug: group.slug, blurb: group.blurb });
-      map.set(group.slug, articles.filter((a) => names.has(a.category.trim().toLowerCase())).length);
+    if (homeData?.categoryCounts) {
+      for (const [slug, count] of Object.entries(homeData.categoryCounts)) {
+        map.set(slug, count);
+      }
     }
     return map;
-  }, [articles]);
+  }, [homeData?.categoryCounts]);
 
   return (
     <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16">
@@ -1740,6 +1934,7 @@ function HomeView({
               <AppLink
                 href={articleHref(featuredArticle.slug)}
                 onNavigate={onNavigate}
+                aria-label={featuredArticle.title}
                 className="block bg-[var(--surface-alt)]"
               >
                 <CoverImage
@@ -1778,7 +1973,7 @@ function HomeView({
                 )}
                 <div className="mt-4 flex flex-wrap items-center gap-3 text-xs text-[var(--text-muted)]">
                   <time dateTime={featuredArticle.createdAt}>{formatDate(featuredArticle.createdAt)}</time>
-                  <span>· {readTime(featuredArticle.content)} min read</span>
+                  <span>· {articleReadTime(featuredArticle)} min read</span>
                   {featuredArticle.productCount > 0 && (
                     <span>· {featuredArticle.productCount} Amazon picks inside</span>
                   )}
@@ -1845,7 +2040,8 @@ function HomeView({
       {/* 4. Trending Amazon Finds (real DB products linked to published guides) */}
       {featuredProducts.length > 0 && (
         <TrendingProductsCarousel
-          products={featuredProducts}
+          initialProducts={featuredProducts}
+          totalProducts={homeData?.featuredProductsTotal ?? featuredProducts.length}
           tag={settings.amazonTag}
           onNavigate={onNavigate}
         />
@@ -1859,7 +2055,7 @@ function HomeView({
               Latest Buying Guides
             </h2>
             <AppLink href="/blog/" onNavigate={onNavigate} className="text-sm font-semibold text-[var(--accent-soft)] hover:underline">
-              View all ({articles.length}) →
+              View all ({totalArticles}) →
             </AppLink>
           </div>
           <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
@@ -1891,7 +2087,7 @@ function HomeView({
                 key={a.id}
                 className="flex items-center gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[var(--shadow-card)]"
               >
-                <AppLink href={articleHref(a.slug)} onNavigate={onNavigate} className="shrink-0">
+                <AppLink href={articleHref(a.slug)} onNavigate={onNavigate} aria-label={a.title} className="shrink-0">
                   <CoverImage
                     article={a}
                     className="h-20 w-24 rounded-lg border border-[var(--border)]"
@@ -1966,37 +2162,67 @@ function HomeView({
   );
 }
 
+function buildBlogHref(page: number, category: string): string {
+  const params = new URLSearchParams();
+  if (category && category !== "all") params.set("category", category);
+  if (page > 1) params.set("page", String(page));
+  const qs = params.toString();
+  return qs ? `/blog/?${qs}` : "/blog/";
+}
+
 function BlogArchiveView({
   settings,
-  articles,
-  loading,
-  error,
-  onRetry,
+  page,
+  selectedCat,
+  ssrCategories,
+  ssrArchive,
+  onCategoriesLoaded,
   onNavigate,
 }: {
   settings: Settings;
-  articles: Article[];
-  loading: boolean;
-  error: boolean;
-  onRetry: () => void;
+  page: number;
+  selectedCat: string;
+  ssrCategories: string[];
+  ssrArchive?: SsrInitialData["archivePage"];
+  onCategoriesLoaded: (cats: string[]) => void;
   onNavigate: (href: string) => void;
 }) {
-  const [page, setPage] = useState(1);
-  const [selectedCat, setSelectedCat] = useState<string>("all");
+  const matchedSsr =
+    ssrArchive && ssrArchive.page === page && ssrArchive.category === selectedCat ? ssrArchive : undefined;
 
-  const activeCategories = useMemo(() => {
-    const unique = [...new Set(articles.map((a) => a.category.trim()).filter(Boolean))].sort();
-    return unique;
-  }, [articles]);
+  const query = useQuery({
+    queryKey: ["public-articles", "archive", page, selectedCat],
+    queryFn: () =>
+      api.listPublicArticles({
+        page,
+        limit: BLOG_PAGE_SIZE,
+        ...(selectedCat !== "all" ? { category: selectedCat } : {}),
+      }),
+    initialData: matchedSsr
+      ? {
+          articles: matchedSsr.articles,
+          categories: ssrCategories,
+          popular: [],
+          total: matchedSsr.total,
+          totalAll: matchedSsr.totalAll,
+          page: matchedSsr.page,
+          totalPages: matchedSsr.totalPages,
+        }
+      : undefined,
+    initialDataUpdatedAt: matchedSsr ? Date.now() : 0,
+  });
 
-  const filtered = useMemo(() => {
-    if (selectedCat === "all") return articles;
-    return articles.filter((a) => a.category.trim().toLowerCase() === selectedCat.toLowerCase());
-  }, [articles, selectedCat]);
+  useEffect(() => {
+    if (query.data?.categories?.length) {
+      onCategoriesLoaded(query.data.categories);
+    }
+  }, [query.data?.categories, onCategoriesLoaded]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / BLOG_PAGE_SIZE));
+  const paged = query.data?.articles ?? [];
+  const activeCategories = query.data?.categories?.length ? query.data.categories : ssrCategories;
+  const totalPages = Math.max(1, query.data?.totalPages ?? 1);
   const currentPage = Math.min(page, totalPages);
-  const paged = filtered.slice((currentPage - 1) * BLOG_PAGE_SIZE, currentPage * BLOG_PAGE_SIZE);
+  const totalAll = query.data?.totalAll ?? query.data?.total ?? paged.length;
 
   return (
     <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16 pt-8">
@@ -2011,36 +2237,30 @@ function BlogArchiveView({
 
         {activeCategories.length > 0 && (
           <div className="mt-6 flex flex-wrap gap-2" aria-label="Filter by category">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedCat("all");
-                setPage(1);
-              }}
+            <AppLink
+              href="/blog/"
+              onNavigate={onNavigate}
               className={`rounded-full px-4 py-2 text-sm font-semibold ${
                 selectedCat === "all"
                   ? "bg-[var(--accent)] text-white"
                   : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
               }`}
             >
-              All ({articles.length})
-            </button>
+              All ({totalAll})
+            </AppLink>
             {activeCategories.map((cat) => (
-              <button
+              <AppLink
                 key={cat}
-                type="button"
-                onClick={() => {
-                  setSelectedCat(cat);
-                  setPage(1);
-                }}
+                href={buildBlogHref(1, cat)}
+                onNavigate={onNavigate}
                 className={`rounded-full px-4 py-2 text-sm font-semibold ${
-                  selectedCat === cat
+                  selectedCat.toLowerCase() === cat.toLowerCase()
                     ? "bg-[var(--accent)] text-white"
                     : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                 }`}
               >
                 {cat}
-              </button>
+              </AppLink>
             ))}
           </div>
         )}
@@ -2050,13 +2270,13 @@ function BlogArchiveView({
         <AdSlot code={settings.headerAdCode} enabled={settings.adsEnabled} label="Blog archive advertisement" />
       </div>
 
-      {loading && <p className="py-14 text-center text-[var(--text-muted)]">Loading articles…</p>}
-      {error && (
+      {query.isPending && <p className="py-14 text-center text-[var(--text-muted)]">Loading articles…</p>}
+      {query.isError && (
         <div className="py-14 text-center">
           <p className="text-[var(--text-muted)]">Could not load articles.</p>
           <button
             type="button"
-            onClick={onRetry}
+            onClick={() => void query.refetch()}
             className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-bold text-white"
           >
             Try again
@@ -2064,7 +2284,7 @@ function BlogArchiveView({
         </div>
       )}
 
-      {!loading && !error && paged.length > 0 && (
+      {!query.isPending && !query.isError && paged.length > 0 && (
         <section className="mt-8" id="blog-grid" aria-label="Published articles">
           <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {paged.map((a) => (
@@ -2074,8 +2294,10 @@ function BlogArchiveView({
           <Pagination
             page={currentPage}
             totalPages={totalPages}
+            buildHref={(p) => buildBlogHref(p, selectedCat)}
+            onNavigate={onNavigate}
             onChange={(p) => {
-              setPage(p);
+              onNavigate(buildBlogHref(p, selectedCat));
               scrollToId("blog-grid");
             }}
             label="Blog pagination"
@@ -2088,73 +2310,101 @@ function BlogArchiveView({
 
 function CategoryView({
   slug,
+  page,
   settings,
-  articles,
-  loading,
-  error,
-  onRetry,
+  ssrCategories,
+  ssrCategory,
+  onCategoriesLoaded,
   onNavigate,
 }: {
   slug: string;
+  page: number;
   settings: Settings;
-  articles: Article[];
-  loading: boolean;
-  error: boolean;
-  onRetry: () => void;
+  ssrCategories: string[];
+  ssrCategory?: SsrInitialData["categoryPage"];
+  onCategoriesLoaded: (cats: string[]) => void;
   onNavigate: (href: string) => void;
 }) {
-  const [page, setPage] = useState(1);
+  const matchedSsr = ssrCategory && ssrCategory.slug === slug && ssrCategory.page === page ? ssrCategory : undefined;
+
+  const query = useQuery({
+    queryKey: ["public-articles", "category", slug, page],
+    queryFn: () => api.listPublicArticles({ categorySlug: slug, page, limit: CATEGORY_PAGE_SIZE }),
+    initialData: matchedSsr
+      ? {
+          articles: matchedSsr.articles,
+          categories: ssrCategories,
+          popular: [],
+          total: matchedSsr.total,
+          page: matchedSsr.page,
+          totalPages: matchedSsr.totalPages,
+        }
+      : undefined,
+    initialDataUpdatedAt: matchedSsr ? Date.now() : 0,
+  });
+
+  useEffect(() => {
+    if (query.data?.categories?.length) {
+      onCategoriesLoaded(query.data.categories);
+    }
+  }, [query.data?.categories, onCategoriesLoaded]);
+
+  const activeCategories = query.data?.categories?.length ? query.data.categories : ssrCategories;
+  const paged = query.data?.articles ?? [];
+  const totalCount = query.data?.total ?? paged.length;
+  const totalPages = Math.max(1, query.data?.totalPages ?? 1);
+  const currentPage = Math.min(page, totalPages);
+  const loading = query.isPending;
+  const error = query.isError;
 
   const catDef: CategoryDef | null = useMemo(() => {
+    if (matchedSsr?.catDef) return matchedSsr.catDef;
     const found = findCategoryBySlugOrName(slug);
     if (found) return found;
-    const matched = articles.find((a) => slugifyCategory(a.category) === slug);
-    if (matched) {
+    const matchedCat = activeCategories.find((c) => slugifyCategory(c) === slug);
+    if (matchedCat) {
       return {
-        name: matched.category,
-        slug: slugifyCategory(matched.category),
-        blurb: `Curated guides and Amazon recommendations in ${matched.category}.`,
+        name: matchedCat,
+        slug: slugifyCategory(matchedCat),
+        blurb: `Curated guides and Amazon recommendations in ${matchedCat}.`,
       };
     }
     return null;
-  }, [slug, articles]);
-
-  const matchingArticles = useMemo(() => {
-    if (!catDef) return [];
-    const names = matchingCategoryNames(catDef);
-    return articles.filter((a) => names.has(a.category.trim().toLowerCase()));
-  }, [catDef, articles]);
+  }, [matchedSsr?.catDef, slug, activeCategories]);
 
   const parentGroup = catDef ? parentGroupForCategory(catDef) : null;
   const activeSubcategories = useMemo(() => {
     if (!parentGroup) return [];
-    return parentGroup.subcategories.filter((sub) =>
-      articles.some((a) => a.category.trim().toLowerCase() === sub.name.toLowerCase()),
-    );
-  }, [parentGroup, articles]);
+    const activeLower = new Set(activeCategories.map((c) => c.trim().toLowerCase()));
+    return parentGroup.subcategories.filter((sub) => activeLower.has(sub.name.toLowerCase()));
+  }, [parentGroup, activeCategories]);
 
   useEffect(() => {
     if (loading || !catDef) return;
     const base = window.location.origin;
-    const canonical = `${base}/category/${catDef.slug}/`;
-    const isIndexable = matchingArticles.length > 0;
+    const baseCanonical = `${base}/category/${catDef.slug}/`;
+    const canonical = currentPage > 1 ? `${baseCanonical}?page=${currentPage}` : baseCanonical;
+    const isIndexable = totalCount > 0;
     setDocumentMeta({
-      title: `${catDef.name} — Buying Guides & Finds`,
+      title:
+        currentPage > 1
+          ? `${catDef.name} — Page ${currentPage} — Buying Guides & Finds`
+          : `${catDef.name} — Buying Guides & Finds`,
       description: catDef.blurb,
       robots: isIndexable ? "index, follow" : "noindex, follow",
       canonical: isIndexable ? canonical : undefined,
       ogType: "website",
     });
-    setJsonLd("collection", collectionJsonLd(catDef.name, catDef.blurb, canonical));
+    setJsonLd("collection", collectionJsonLd(catDef.name, catDef.blurb, baseCanonical));
     const crumbs = [
       { name: "Home", url: `${base}/` },
       ...(parentGroup && parentGroup.slug !== catDef.slug
         ? [{ name: parentGroup.name, url: `${base}/category/${parentGroup.slug}/` }]
         : []),
-      { name: catDef.name, url: canonical },
+      { name: catDef.name, url: baseCanonical },
     ];
     setJsonLd("breadcrumbs", breadcrumbJsonLd(crumbs));
-  }, [loading, catDef, parentGroup, matchingArticles.length]);
+  }, [loading, catDef, parentGroup, totalCount, currentPage]);
 
   if (loading && !catDef) {
     return (
@@ -2168,10 +2418,6 @@ function CategoryView({
     return <NotFoundView onNavigate={onNavigate} />;
   }
 
-  const totalPages = Math.max(1, Math.ceil(matchingArticles.length / CATEGORY_PAGE_SIZE));
-  const currentPage = Math.min(page, totalPages);
-  const paged = matchingArticles.slice((currentPage - 1) * CATEGORY_PAGE_SIZE, currentPage * CATEGORY_PAGE_SIZE);
-
   const crumbItems = [
     { label: "Home", href: "/" },
     ...(parentGroup && parentGroup.slug !== catDef.slug
@@ -2179,6 +2425,9 @@ function CategoryView({
       : []),
     { label: catDef.name },
   ];
+
+  const buildCategoryHref = (p: number) =>
+    p > 1 ? `/category/${catDef.slug}/?page=${p}` : `/category/${catDef.slug}/`;
 
   return (
     <main id="main-content" className="mx-auto max-w-6xl px-4 pb-16 pt-8">
@@ -2229,7 +2478,7 @@ function CategoryView({
           <p className="text-[var(--text-muted)]">Category articles could not be loaded.</p>
           <button
             type="button"
-            onClick={onRetry}
+            onClick={() => void query.refetch()}
             className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-bold text-white"
           >
             Try again
@@ -2237,7 +2486,7 @@ function CategoryView({
         </div>
       )}
 
-      {!loading && !error && matchingArticles.length === 0 && (
+      {!loading && !error && totalCount === 0 && (
         <section className="mx-auto my-12 max-w-xl rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
           <h2 className="font-display text-2xl">Editorial Guides Coming Soon</h2>
           <p className="mt-3 text-sm leading-relaxed text-[var(--text-muted)]">
@@ -2262,11 +2511,11 @@ function CategoryView({
         </section>
       )}
 
-      {matchingArticles.length > 0 && (
+      {paged.length > 0 && (
         <section className="mt-8" id="category-guides">
           <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4">
             <h2 className="font-display text-2xl">
-              {matchingArticles.length} guide{matchingArticles.length === 1 ? "" : "s"} in {catDef.name}
+              {totalCount} guide{totalCount === 1 ? "" : "s"} in {catDef.name}
             </h2>
             <span className="text-sm text-[var(--text-muted)]">Newest published first</span>
           </div>
@@ -2278,8 +2527,10 @@ function CategoryView({
           <Pagination
             page={currentPage}
             totalPages={totalPages}
+            buildHref={buildCategoryHref}
+            onNavigate={onNavigate}
             onChange={(p) => {
-              setPage(p);
+              onNavigate(buildCategoryHref(p));
               scrollToId("category-guides");
             }}
             label={`${catDef.name} pages`}
@@ -2293,16 +2544,14 @@ function CategoryView({
 function ArticleView({
   slug,
   settings,
-  popular,
-  allArticles = [],
   initialDetail,
+  onCategoriesLoaded,
   onNavigate,
 }: {
   slug: string;
   settings: Settings;
-  popular: Article[];
-  allArticles?: Article[];
-  initialDetail?: { slug: string; article: Article | null; products: Product[]; related: Article[] } | null;
+  initialDetail?: SsrInitialData["articleDetail"];
+  onCategoriesLoaded: (cats: string[]) => void;
   onNavigate: (href: string) => void;
 }) {
   const matchedInitial = initialDetail && initialDetail.slug === slug ? initialDetail : undefined;
@@ -2310,14 +2559,35 @@ function ArticleView({
     queryKey: ["article", slug],
     queryFn: () => api.getArticle({ slug }),
     initialData: matchedInitial
-      ? { article: matchedInitial.article, products: matchedInitial.products, related: matchedInitial.related }
+      ? {
+          article: matchedInitial.article,
+          products: matchedInitial.products,
+          related: matchedInitial.related,
+          popular: matchedInitial.popular,
+          referencedArticles: matchedInitial.referencedArticles,
+        }
       : undefined,
-    initialDataUpdatedAt: 0,
+    initialDataUpdatedAt: matchedInitial ? Date.now() : 0,
   });
+
+  useEffect(() => {
+    if (query.data?.categories?.length) {
+      onCategoriesLoaded(query.data.categories);
+    }
+  }, [query.data?.categories, onCategoriesLoaded]);
 
   const article = query.data?.article ?? null;
   const products = query.data?.products ?? [];
   const related = query.data?.related ?? [];
+  const popular = query.data?.popular ?? [];
+  const referencedArticles = useMemo(
+    () => [
+      ...(query.data?.referencedArticles ?? []),
+      ...related,
+      ...popular,
+    ],
+    [query.data?.referencedArticles, related, popular],
+  );
 
   useEffect(() => {
     if (query.isPending) return;
@@ -2452,7 +2722,7 @@ function ArticleView({
             article={article}
             products={products}
             settings={settings}
-            allArticles={allArticles}
+            allArticles={referencedArticles}
             onNavigate={onNavigate}
           />
 
@@ -2523,9 +2793,11 @@ function ArticleView({
 
 function SearchView({
   initialQuery,
+  ssrSearch,
   onNavigate,
 }: {
   initialQuery: string;
+  ssrSearch?: SsrInitialData["searchPage"];
   onNavigate: (href: string) => void;
 }) {
   const [term, setTerm] = useState(initialQuery);
@@ -2534,9 +2806,14 @@ function SearchView({
   }, [initialQuery]);
 
   const trimmed = initialQuery.trim();
+  const matchedSsr = ssrSearch && ssrSearch.query === trimmed ? ssrSearch : undefined;
   const query = useQuery({
-    queryKey: ["search-articles", trimmed],
-    queryFn: () => api.listPublicArticles({ limit: 100, ...(trimmed ? { search: trimmed } : {}) }),
+    queryKey: ["public-articles", "search", trimmed],
+    queryFn: () => api.listPublicArticles({ limit: trimmed ? 100 : 24, ...(trimmed ? { search: trimmed } : {}) }),
+    initialData: matchedSsr
+      ? { articles: matchedSsr.articles, categories: [], popular: [], total: matchedSsr.total }
+      : undefined,
+    initialDataUpdatedAt: matchedSsr ? Date.now() : 0,
   });
 
   const results = query.data?.articles ?? [];
@@ -2806,10 +3083,37 @@ const FALLBACK_SETTINGS: Settings = {
 
 interface SsrInitialData {
   settings?: Settings;
-  articles?: Article[];
-  popular?: Article[];
-  featuredProducts?: FeaturedProduct[];
-  articleDetail?: { slug: string; article: Article | null; products: Product[]; related: Article[] };
+  activeCategories?: string[];
+  homePage?: HomeDataResponse;
+  archivePage?: {
+    articles: ArticleSummary[];
+    page: number;
+    totalPages: number;
+    total: number;
+    totalAll: number;
+    category: string;
+  };
+  categoryPage?: {
+    slug: string;
+    catDef: CategoryDef;
+    articles: ArticleSummary[];
+    page: number;
+    totalPages: number;
+    total: number;
+  };
+  searchPage?: {
+    query: string;
+    articles: ArticleSummary[];
+    total: number;
+  };
+  articleDetail?: {
+    slug: string;
+    article: Article | null;
+    products: Product[];
+    related: ArticleSummary[];
+    popular?: ArticleSummary[];
+    referencedArticles?: ArticleSummary[];
+  };
 }
 
 function readSsrInitialData(): SsrInitialData | null {
@@ -2825,6 +3129,15 @@ function readSsrInitialData(): SsrInitialData | null {
 export function App() {
   const [route, setRoute] = useState<RouteState>(() => parseLocation());
   const [ssrData] = useState<SsrInitialData | null>(() => readSsrInitialData());
+  const [activeCategories, setActiveCategories] = useState<string[]>(() => ssrData?.activeCategories ?? []);
+
+  const handleCategoriesLoaded = useCallback((cats: string[]) => {
+    if (!cats || cats.length === 0) return;
+    setActiveCategories((prev) => {
+      if (prev.length === cats.length && prev.every((v, i) => v === cats[i])) return prev;
+      return cats;
+    });
+  }, []);
 
   const navigate = useCallback((href: string, replace = false) => {
     const target = new URL(href, window.location.origin);
@@ -2847,27 +3160,27 @@ export function App() {
     queryKey: ["settings"],
     queryFn: () => api.getSettings({}),
     initialData: ssrData?.settings ? { settings: ssrData.settings } : undefined,
-  });
-  const publicQuery = useQuery({
-    queryKey: ["public-articles", "all"],
-    queryFn: () => api.listPublicArticles({ limit: 500 }),
-    initialData: ssrData?.articles
-      ? { articles: ssrData.articles, categories: [], popular: ssrData.popular ?? [] }
-      : undefined,
-  });
-  const picksQuery = useQuery({
-    queryKey: ["featured-products"],
-    queryFn: () => api.getFeaturedProducts({ limit: 48 }),
-    enabled: route.kind === "home",
-    initialData: ssrData?.featuredProducts ? { products: ssrData.featuredProducts } : undefined,
+    initialDataUpdatedAt: ssrData?.settings ? Date.now() : 0,
   });
 
+  const homeQuery = useQuery({
+    queryKey: ["public-articles", "home"],
+    queryFn: () => api.getHomeData({ trendingLimit: 6 }),
+    enabled: route.kind === "home",
+    initialData: route.kind === "home" ? ssrData?.homePage : undefined,
+    initialDataUpdatedAt: route.kind === "home" && ssrData?.homePage ? Date.now() : 0,
+  });
+
+  useEffect(() => {
+    if (homeQuery.data?.activeCategories?.length) {
+      handleCategoriesLoaded(homeQuery.data.activeCategories);
+    }
+  }, [homeQuery.data?.activeCategories, handleCategoriesLoaded]);
+
   const settings: Settings = settingsQuery.data?.settings ?? FALLBACK_SETTINGS;
-  const articles = useMemo(() => publicQuery.data?.articles ?? [], [publicQuery.data]);
-  const popular = useMemo(() => publicQuery.data?.popular ?? [], [publicQuery.data]);
   const activeCategoryNames = useMemo(
-    () => new Set(articles.map((a) => a.category.trim().toLowerCase())),
-    [articles],
+    () => new Set(activeCategories.map((c) => c.trim().toLowerCase())),
+    [activeCategories],
   );
 
   // Centralized route SEO (ArticleView and CategoryView manage their own richer data-driven metadata).
@@ -2889,13 +3202,15 @@ export function App() {
     } else if (route.kind === "blog") {
       const desc =
         "Browse all editorial buying guides, gift roundups, kitchen essentials, and curated Amazon recommendations from Celebrations Stuff.";
+      const isFiltered = route.category !== "all";
+      const canonical = route.page > 1 ? `${base}/blog/?page=${route.page}` : `${base}/blog/`;
       setDocumentMeta({
-        title: "Blog & All Buying Guides",
+        title: route.page > 1 ? `Blog & All Buying Guides — Page ${route.page}` : "Blog & All Buying Guides",
         description: desc,
-        canonical: `${base}/blog/`,
-        robots: "index, follow",
+        canonical: isFiltered ? undefined : canonical,
+        robots: isFiltered ? "noindex, follow" : "index, follow",
       });
-      setJsonLd("collection", collectionJsonLd("Blog & All Buying Guides", desc, `${base}/blog/`));
+      setJsonLd("collection", collectionJsonLd("Blog & All Buying Guides", desc, canonical));
       setJsonLd("breadcrumbs", breadcrumbJsonLd([{ name: "Home", url: `${base}/` }, { name: "Blog", url: `${base}/blog/` }]));
     } else if (route.kind === "search") {
       setDocumentMeta({
@@ -2968,33 +3283,33 @@ export function App() {
         {route.kind === "home" && (
           <HomeView
             settings={settings}
-            articles={articles}
-            featuredProducts={picksQuery.data?.products ?? []}
-            loading={publicQuery.isPending}
-            error={publicQuery.isError}
-            onRetry={() => void publicQuery.refetch()}
+            homeData={homeQuery.data}
+            loading={homeQuery.isPending}
+            error={homeQuery.isError}
+            onRetry={() => void homeQuery.refetch()}
             onNavigate={navigate}
           />
         )}
         {route.kind === "blog" && (
           <BlogArchiveView
             settings={settings}
-            articles={articles}
-            loading={publicQuery.isPending}
-            error={publicQuery.isError}
-            onRetry={() => void publicQuery.refetch()}
+            page={route.page}
+            selectedCat={route.category}
+            ssrCategories={activeCategories}
+            ssrArchive={ssrData?.archivePage}
+            onCategoriesLoaded={handleCategoriesLoaded}
             onNavigate={navigate}
           />
         )}
         {route.kind === "category" && (
           <CategoryView
-            key={route.slug}
+            key={`${route.slug}-${route.page}`}
             slug={route.slug}
+            page={route.page}
             settings={settings}
-            articles={articles}
-            loading={publicQuery.isPending}
-            error={publicQuery.isError}
-            onRetry={() => void publicQuery.refetch()}
+            ssrCategories={activeCategories}
+            ssrCategory={ssrData?.categoryPage}
+            onCategoriesLoaded={handleCategoriesLoaded}
             onNavigate={navigate}
           />
         )}
@@ -3003,13 +3318,14 @@ export function App() {
             key={route.slug}
             slug={route.slug}
             settings={settings}
-            popular={popular}
-            allArticles={articles}
             initialDetail={ssrData?.articleDetail}
+            onCategoriesLoaded={handleCategoriesLoaded}
             onNavigate={navigate}
           />
         )}
-        {route.kind === "search" && <SearchView initialQuery={route.query} onNavigate={navigate} />}
+        {route.kind === "search" && (
+          <SearchView initialQuery={route.query} ssrSearch={ssrData?.searchPage} onNavigate={navigate} />
+        )}
         {route.kind === "page" && route.page === "contact" && <ContactView onNavigate={navigate} />}
         {route.kind === "page" && route.page !== "contact" && (
           <StaticPageView page={route.page} onNavigate={navigate} />

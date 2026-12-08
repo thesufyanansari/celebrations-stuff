@@ -7,13 +7,18 @@ import type { Db } from "./db.js";
 import { extractAsin, formatErrorDetails, isValidAmazonUrl, log, slugify, withTag } from "./lib.js";
 import {
   getProductsForArticle,
-  getTrendingProducts,
+  getTrendingProductsPool,
   productCounts,
   toArticle,
   toMessage,
   toProduct,
   toSettings,
 } from "./serializers.js";
+import {
+  fetchArticleDetailData,
+  fetchHomePageData,
+  fetchPagedPublicArticles,
+} from "./public-data.js";
 import {
   articleInputSchema,
   contactSchema,
@@ -186,68 +191,62 @@ export function createApiRouter(db: Db): Router {
     ok(res, { settings: toSettings(s) });
   });
 
-  // ---------- public: featured products (real DB picks for homepage) ----------
-  r.get("/featured-products", async (req, res) => {
-    const limit = Math.min(72, parseQueryLimit(req.query.limit, 48));
+  // ---------- public: homepage route-specific summary payload ----------
+  r.get("/home", async (req, res) => {
+    const batchLimit = Math.min(48, Math.max(1, parseQueryLimit(req.query.trendingLimit, 6)));
     const tag = await getAmazonTag(db);
-    const ranked = await getTrendingProducts(db, tag, limit);
-    ok(res, { products: ranked });
+    const homeData = await fetchHomePageData(db, tag, batchLimit);
+    ok(res, homeData);
   });
 
-  // ---------- public: articles ----------
-  r.get("/articles", async (req, res) => {
-    const limit = parseQueryLimit(req.query.limit);
-    const category = typeof req.query.category === "string" ? req.query.category : undefined;
-    const search = typeof req.query.search === "string" ? req.query.search : undefined;
-    const all = await db.select().from(articles).where(eq(articles.status, "published")).orderBy(desc(articles.createdAt));
-    const counts = await productCounts(db);
-    const categories = [...new Set(all.map((a) => a.category).filter(Boolean))].sort();
-    let filtered = all;
-    if (category) filtered = filtered.filter((a) => a.category === category);
-    if (search) {
-      const q = search.toLowerCase();
-      filtered = filtered.filter(
-        (a) =>
-          a.title.toLowerCase().includes(q) ||
-          a.excerpt.toLowerCase().includes(q) ||
-          a.category.toLowerCase().includes(q) ||
-          a.tags.toLowerCase().includes(q),
-      );
-    }
-    const popular = [...all].sort((a, b) => b.views - a.views).slice(0, 5);
+  // ---------- public: featured products (paginated batches for carousel) ----------
+  r.get("/featured-products", async (req, res) => {
+    const limit = Math.min(72, Math.max(1, parseQueryLimit(req.query.limit, 12)));
+    const rawOffset = typeof req.query.offset === "string" ? Number.parseInt(req.query.offset, 10) : 0;
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+    const tag = await getAmazonTag(db);
+    const pool = await getTrendingProductsPool(db, tag, 48);
     ok(res, {
-      articles: filtered.slice(0, limit).map((a) => toArticle(a, counts.get(a.id) ?? 0)),
-      categories,
-      popular: popular.map((a) => toArticle(a, counts.get(a.id) ?? 0)),
+      products: pool.slice(offset, offset + limit),
+      total: pool.length,
+      offset,
+      limit,
+    });
+  });
+
+  // ---------- public: articles (lightweight summaries + pagination, no content) ----------
+  r.get("/articles", async (req, res) => {
+    const limit = parseQueryLimit(req.query.limit, 12);
+    const rawPage = typeof req.query.page === "string" ? Number.parseInt(req.query.page, 10) : 1;
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const category = typeof req.query.category === "string" ? req.query.category : undefined;
+    const categorySlug = typeof req.query.categorySlug === "string" ? req.query.categorySlug : undefined;
+    const search = typeof req.query.search === "string" ? req.query.search : undefined;
+
+    const result = await fetchPagedPublicArticles(db, { page, limit, category, categorySlug, search });
+    ok(res, {
+      articles: result.articles,
+      categories: result.activeCategories,
+      popular: [],
+      total: result.total,
+      totalAll: result.totalAll,
+      page: result.page,
+      totalPages: result.totalPages,
     });
   });
 
   r.get("/articles/:slug", async (req, res) => {
     const slug = req.params.slug;
-    const rows = await db.select().from(articles).where(eq(articles.slug, slug)).limit(1);
-    const row = rows[0];
-    if (!row || row.status !== "published") throw notFound("Article");
-    await db.update(articles).set({ views: row.views + 1 }).where(eq(articles.id, row.id));
-    const counts = await productCounts(db);
     const tag = await getAmazonTag(db);
-    const prods = await getProductsForArticle(db, row.id);
-    const siblings = await db
-      .select()
-      .from(articles)
-      .where(eq(articles.status, "published"))
-      .orderBy(desc(articles.createdAt));
-    const related = siblings
-      .filter((a) => a.id !== row.id)
-      .sort((a, b) => {
-        const aScore = a.category === row.category ? 1 : 0;
-        const bScore = b.category === row.category ? 1 : 0;
-        return bScore - aScore;
-      })
-      .slice(0, 4);
+    const detail = await fetchArticleDetailData(db, slug, tag, { incrementViews: true });
+    if (!detail) throw notFound("Article");
     ok(res, {
-      article: toArticle({ ...row, views: row.views + 1 }, counts.get(row.id) ?? 0),
-      products: prods.map((p) => ({ ...p, amazonUrl: withTag(p.amazonUrl, tag) })),
-      related: related.map((a) => toArticle(a, counts.get(a.id) ?? 0)),
+      article: detail.article,
+      products: detail.products,
+      related: detail.related,
+      popular: detail.popular,
+      referencedArticles: detail.referencedArticles,
+      categories: detail.activeCategories,
     });
   });
 

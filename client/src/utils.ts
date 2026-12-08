@@ -10,6 +10,13 @@ export function readTime(content: string): number {
   return Math.max(1, Math.round(words / 200));
 }
 
+export function articleReadTime(article: { readTimeMinutes?: number; content?: string }): number {
+  if (typeof article.readTimeMinutes === "number" && article.readTimeMinutes > 0) {
+    return article.readTimeMinutes;
+  }
+  return article.content ? readTime(article.content) : 1;
+}
+
 /** Appends the site's Amazon Associates tag to any amazon.* link that lacks one. */
 export function withTag(url: string, tag: string): string {
   const trimmed = url.trim();

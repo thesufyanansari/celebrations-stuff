@@ -1,9 +1,8 @@
-import { asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { articles, articleProducts, contactMessages, products, siteSettings } from "./schema.js";
 import { extractAsin, withTag } from "./lib.js";
 
 type ArticleRow = typeof articles.$inferSelect;
-type ProductRow = typeof products.$inferSelect;
 type SettingsRow = typeof siteSettings.$inferSelect;
 type MessageRow = typeof contactMessages.$inferSelect;
 
@@ -11,7 +10,63 @@ function iso(d: Date | string): string {
   return d instanceof Date ? d.toISOString() : new Date(d).toISOString();
 }
 
-/** camelCase article shape — identical fields to the original articleShape. */
+export function computeReadTimeMinutes(content: string): number {
+  const words = content.trim().split(/\s+/).filter(Boolean).length;
+  return Math.max(1, Math.round(words / 200));
+}
+
+export interface ArticleSummaryRow {
+  id: number;
+  title: string;
+  slug: string;
+  excerpt: string;
+  coverImageUrl: string;
+  category: string;
+  status: string;
+  featured: boolean;
+  views: number;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+  readTimeMinutes?: number | string | null;
+}
+
+/** Lightweight summary column projection (excludes longtext `content` and `tags`). */
+export const articleSummaryColumns = {
+  id: articles.id,
+  title: articles.title,
+  slug: articles.slug,
+  excerpt: articles.excerpt,
+  coverImageUrl: articles.coverImageUrl,
+  category: articles.category,
+  status: articles.status,
+  featured: articles.featured,
+  views: articles.views,
+  createdAt: articles.createdAt,
+  updatedAt: articles.updatedAt,
+  readTimeMinutes: sql<number>`GREATEST(1, ROUND(CHAR_LENGTH(${articles.content}) / 1150))`,
+};
+
+/** Lightweight article summary DTO — never includes full article `content`. */
+export function toArticleSummary(row: ArticleSummaryRow, productCount: number) {
+  const rt = Number(row.readTimeMinutes);
+  return {
+    id: row.id,
+    title: row.title,
+    slug: row.slug,
+    excerpt: row.excerpt,
+    coverImageUrl: row.coverImageUrl,
+    category: row.category,
+    status: row.status,
+    featured: row.featured,
+    views: row.views,
+    createdAt: iso(row.createdAt),
+    updatedAt: iso(row.updatedAt),
+    productCount,
+    readTimeMinutes: Number.isFinite(rt) && rt > 0 ? Math.round(rt) : 1,
+  };
+}
+
+/** Full camelCase article shape (used on single-article view & admin editor). */
 export function toArticle(row: ArticleRow, productCount: number) {
   return {
     id: row.id,
@@ -28,6 +83,7 @@ export function toArticle(row: ArticleRow, productCount: number) {
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
     productCount,
+    readTimeMinutes: computeReadTimeMinutes(row.content),
   };
 }
 
@@ -131,29 +187,40 @@ export async function getProductsForArticle(
   return legacyRows.map((r) => toProduct({ ...r, asin: extractAsin(r.amazonUrl) }));
 }
 
-/** One pass over all products -> articleId => count (dual-table compatible). */
-export async function productCounts(db: import("./db.js").Db): Promise<Map<number, number>> {
+/** Product counts scoped to an explicit list of articleIds (or all if omitted). */
+export async function productCounts(
+  db: import("./db.js").Db,
+  articleIds?: number[],
+): Promise<Map<number, number>> {
   const map = new Map<number, number>();
+  if (articleIds && articleIds.length === 0) return map;
+
   try {
-    const apCounts = await db
+    const query = db
       .select({
         articleId: articleProducts.articleId,
         count: sql<number>`count(*)`.as("count"),
       })
-      .from(articleProducts)
-      .groupBy(articleProducts.articleId);
+      .from(articleProducts);
 
-    if (apCounts.length > 0) {
+    const apCounts = articleIds
+      ? await query.where(inArray(articleProducts.articleId, articleIds)).groupBy(articleProducts.articleId)
+      : await query.groupBy(articleProducts.articleId);
+
+    if (apCounts.length > 0 || articleIds) {
       for (const row of apCounts) {
         map.set(row.articleId, Number(row.count));
       }
-      return map;
+      if (apCounts.length > 0) return map;
     }
   } catch {
     // fall through to legacy table
   }
 
-  const prods = await db.select({ articleId: products.articleId }).from(products);
+  const legacyQuery = db.select({ articleId: products.articleId }).from(products);
+  const prods = articleIds
+    ? await legacyQuery.where(inArray(products.articleId, articleIds))
+    : await legacyQuery;
   for (const p of prods) {
     if (p.articleId !== null && p.articleId !== undefined) {
       map.set(p.articleId, (map.get(p.articleId) ?? 0) + 1);
@@ -162,22 +229,60 @@ export async function productCounts(db: import("./db.js").Db): Promise<Map<numbe
   return map;
 }
 
-export async function getTrendingProducts(
-  db: import("./db.js").Db,
-  amazonTag: string,
-  limit = 48,
-  referenceDate: Date = new Date(),
-) {
-  const pubArticles = await db
-    .select()
+/** Fast aggregate of published article counts per category via SQL GROUP BY. */
+export async function getPublishedCategoryStats(db: import("./db.js").Db) {
+  const rows = await db
+    .select({
+      category: articles.category,
+      count: sql<number>`count(*)`.as("count"),
+    })
     .from(articles)
     .where(eq(articles.status, "published"))
-    .orderBy(desc(articles.createdAt), desc(articles.id));
+    .groupBy(articles.category);
 
-  if (pubArticles.length === 0) return [];
+  const countsByCategory = new Map<string, number>();
+  const activeSet = new Set<string>();
+  let totalCount = 0;
+  for (const r of rows) {
+    const cat = r.category.trim();
+    const n = Number(r.count) || 0;
+    totalCount += n;
+    if (cat) {
+      activeSet.add(cat);
+      countsByCategory.set(cat.toLowerCase(), (countsByCategory.get(cat.toLowerCase()) ?? 0) + n);
+    }
+  }
+  const activeCategories = [...activeSet].sort();
+  return { activeCategories, totalCount, countsByCategory };
+}
 
-  const articleMap = new Map(pubArticles.map((a) => [a.id, a]));
-  const candidateProducts: Array<{
+type TrendingArticleMeta = {
+  id: number;
+  title: string;
+  slug: string;
+  category: string;
+  createdAt: Date;
+};
+
+async function collectTrendingBatch(
+  db: import("./db.js").Db,
+  articleSlice: TrendingArticleMeta[],
+  amazonTag: string,
+  seenAsins: Set<string>,
+  seenKeys: Set<string>,
+  out: Array<
+    ReturnType<typeof toProduct> & {
+      articleTitle: string;
+      articleSlug: string;
+      articleCategory: string;
+    }
+  >,
+  maxTotal = 72,
+) {
+  if (articleSlice.length === 0 || out.length >= maxTotal) return;
+  const ids = articleSlice.map((a) => a.id);
+  const articleMap = new Map(articleSlice.map((a) => [a.id, a]));
+  const candidates: Array<{
     product: {
       id: number;
       title: string;
@@ -189,14 +294,13 @@ export async function getTrendingProducts(
       badge?: string;
       sortOrder?: number;
     };
-    article: ArticleRow;
+    article: TrendingArticleMeta;
     shortNote: string;
     badge: string;
     sortOrder: number;
   }> = [];
 
   try {
-    const pubArticleIds = pubArticles.map((a) => a.id);
     const apRows = await db
       .select({
         product: products,
@@ -204,7 +308,7 @@ export async function getTrendingProducts(
       })
       .from(articleProducts)
       .innerJoin(products, eq(articleProducts.productId, products.id))
-      .where(inArray(articleProducts.articleId, pubArticleIds))
+      .where(inArray(articleProducts.articleId, ids))
       .orderBy(asc(articleProducts.sortOrder), asc(articleProducts.id));
 
     if (apRows.length > 0) {
@@ -217,10 +321,9 @@ export async function getTrendingProducts(
         }
         list.push(r);
       }
-      for (const art of pubArticles) {
-        const artProds = prodsByArticle.get(art.id) || [];
-        for (const item of artProds) {
-          candidateProducts.push({
+      for (const art of articleSlice) {
+        for (const item of prodsByArticle.get(art.id) || []) {
+          candidates.push({
             product: item.product,
             article: art,
             shortNote: item.articleProduct.shortNote,
@@ -234,8 +337,8 @@ export async function getTrendingProducts(
     // fall through to legacy
   }
 
-  if (candidateProducts.length === 0) {
-    const allProds = await db
+  if (candidates.length === 0) {
+    const legacyProds = await db
       .select({
         id: products.id,
         articleId: products.articleId,
@@ -248,9 +351,11 @@ export async function getTrendingProducts(
         sortOrder: products.sortOrder,
       })
       .from(products)
+      .where(inArray(products.articleId, ids))
       .orderBy(asc(products.sortOrder), asc(products.id));
-    const prodsByArticle = new Map<number, typeof allProds>();
-    for (const p of allProds) {
+
+    const prodsByArticle = new Map<number, typeof legacyProds>();
+    for (const p of legacyProds) {
       if (p.articleId === null || !articleMap.has(p.articleId)) continue;
       let list = prodsByArticle.get(p.articleId);
       if (!list) {
@@ -259,10 +364,9 @@ export async function getTrendingProducts(
       }
       list.push(p);
     }
-    for (const art of pubArticles) {
-      const artProds = prodsByArticle.get(art.id) || [];
-      for (const p of artProds) {
-        candidateProducts.push({
+    for (const art of articleSlice) {
+      for (const p of prodsByArticle.get(art.id) || []) {
+        candidates.push({
           product: p,
           article: art,
           shortNote: p.shortNote,
@@ -273,18 +377,7 @@ export async function getTrendingProducts(
     }
   }
 
-  // Deduplicate products across articles by ASIN (or title/URL)
-  const seenAsins = new Set<string>();
-  const seenKeys = new Set<string>();
-  const deduplicated: Array<
-    ReturnType<typeof toProduct> & {
-      articleTitle: string;
-      articleSlug: string;
-      articleCategory: string;
-    }
-  > = [];
-
-  for (const item of candidateProducts) {
+  for (const item of candidates) {
     const asin = item.product.asin || extractAsin(item.product.amazonUrl);
     const key = asin || item.product.title.toLowerCase().trim();
     if (asin && seenAsins.has(asin)) continue;
@@ -293,7 +386,7 @@ export async function getTrendingProducts(
     if (asin) seenAsins.add(asin);
     seenKeys.add(key);
 
-    deduplicated.push({
+    out.push({
       ...toProduct({
         ...item.product,
         articleId: item.article.id,
@@ -307,7 +400,49 @@ export async function getTrendingProducts(
       articleCategory: item.article.category,
     });
 
-    if (deduplicated.length >= 72) break;
+    if (out.length >= maxTotal) break;
+  }
+}
+
+export async function getTrendingProductsPool(
+  db: import("./db.js").Db,
+  amazonTag: string,
+  maxPool = 48,
+  referenceDate: Date = new Date(),
+) {
+  const pubArticles = await db
+    .select({
+      id: articles.id,
+      title: articles.title,
+      slug: articles.slug,
+      category: articles.category,
+      createdAt: articles.createdAt,
+    })
+    .from(articles)
+    .where(eq(articles.status, "published"))
+    .orderBy(desc(articles.createdAt), desc(articles.id));
+
+  if (pubArticles.length === 0) return [];
+
+  const seenAsins = new Set<string>();
+  const seenKeys = new Set<string>();
+  const deduplicated: Array<
+    ReturnType<typeof toProduct> & {
+      articleTitle: string;
+      articleSlug: string;
+      articleCategory: string;
+    }
+  > = [];
+
+  // Process in chunks starting with the newest 30 articles so we don't scan all 500+ older articles unnecessarily.
+  const targetPool = 72;
+  const chunkSizes = [30, 80, pubArticles.length];
+  let cursor = 0;
+  for (const size of chunkSizes) {
+    if (deduplicated.length >= targetPool || cursor >= pubArticles.length) break;
+    const end = Math.min(pubArticles.length, cursor + size);
+    await collectTrendingBatch(db, pubArticles.slice(cursor, end), amazonTag, seenAsins, seenKeys, deduplicated, 72);
+    cursor = end;
   }
 
   if (deduplicated.length === 0) return [];
@@ -321,5 +456,17 @@ export async function getTrendingProducts(
   const offset = (elapsedDays * 3) % deduplicated.length;
 
   const rotated = [...deduplicated.slice(offset), ...deduplicated.slice(0, offset)];
-  return rotated.slice(0, limit);
+  return rotated.slice(0, maxPool);
+}
+
+export async function getTrendingProducts(
+  db: import("./db.js").Db,
+  amazonTag: string,
+  limit = 48,
+  referenceDate: Date = new Date(),
+  offset = 0,
+) {
+  const pool = await getTrendingProductsPool(db, amazonTag, 48, referenceDate);
+  if (offset === 0 && limit >= pool.length) return pool;
+  return pool.slice(offset, offset + limit);
 }
